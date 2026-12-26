@@ -1,0 +1,11 @@
+[Unit]
+Description=Weekly ciphertext integrity patrol
+
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00 UTC
+Persistent=true
+RandomizedDelaySec=10min
+Unit=uv-weekly.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+.lab/
+paper-kit/target/
+__pycache__/
+*.key
+*.svg
+*.par2
+*.sha256
+/sidecar/state/
+/sidecar/ssh.conf
+/sidecar/known_hosts
+/sidecar/transport-identity*

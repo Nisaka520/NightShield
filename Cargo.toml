@@ -1,0 +1,21 @@
+[workspace]
+members = ["crates/core", "crates/platform", "crates/app"]
+resolver = "2"
+
+[workspace.package]
+license = "MIT OR Apache-2.0"
+edition = "2024"
+rust-version = "1.101"
+publish = false
+
+[workspace.dependencies]
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+getrandom = { version = "=0.4.4", default-features = false }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = "symbols"
+
+[profile.test]
+opt-level = 2

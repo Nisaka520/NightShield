@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+
+[package]
+license = "MIT OR Apache-2.0"
+name = "usbvault-recover"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+publish = false
+
+[dependencies]
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
+unicode-normalization = { version = "=0.1.26", default-features = false }
+windows-sys = { version = "=0.61.2", default-features = false, features = [
+    "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO",
+    "Win32_System_Memory", "Win32_System_Threading", "Win32_System_Power", "Win32_UI_WindowsAndMessaging",
+    "Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_SystemServices"
+] }
+
+[dev-dependencies]
+argon2 = { version = "=0.6.0", default-features = false, features = ["zeroize"] }
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["zeroize"] }
+getrandom = { version = "=0.4.4", default-features = false }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+overflow-checks = true

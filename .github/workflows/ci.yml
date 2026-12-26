@@ -1,0 +1,168 @@
+name: NightShield CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: 1.101.0
+  RUST_TEST_THREADS: "1"
+  CARGO_TERM_COLOR: never
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install pinned build inputs
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy --no-self-update
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          cargo fetch --locked --manifest-path dongle/Cargo.toml --target x86_64-pc-windows-msvc
+          cargo fetch --locked --manifest-path gui/Cargo.toml --target x86_64-pc-windows-msvc
+          python -I -B -m pip download --only-binary=:all: --require-hashes -r recovery-py/requirements-win312.txt -d recovery-py/.local/wheels
+          python -I -B -m pip install --no-index --find-links recovery-py/.local/wheels --only-binary=:all: --require-hashes -r recovery-py/requirements-win312.txt
+      - name: Test both lockfiles, build static Windows programs and inspect imports
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+          cargo metadata --format-version 1 --locked --offline --filter-platform x86_64-pc-windows-msvc | Out-Null
+          cargo test --locked --offline -p usbvault-core --features interop --example usbvault-interop
+          pwsh -NoProfile -File scripts/verify-release.ps1 -Test
+          pwsh -NoProfile -File scripts/build.ps1 -Zip
+          pwsh -NoProfile -File recovery/scripts/build.ps1 -Test
+          pwsh -NoProfile -File recovery-c/scripts/build_and_test.ps1
+          pwsh -NoProfile -File scripts/interop.ps1
+          python -I -B -X utf8 recovery-py/tests/test_recovery.py
+          python -I -B -X utf8 recovery-py/tests/test_capsule.py
+          pwsh -NoProfile -File scripts/four-way.ps1
+      - name: Check separate Windows workspaces
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($project in 'backup-sidecar/paper-kit','v2-proto','proxy') {
+            Push-Location $project
+            try {
+              cargo fmt --all --check
+              cargo clippy --locked --all-targets -- -D warnings
+              cargo test --locked
+              if ($project -eq 'proxy') { pwsh -NoProfile -File scripts/build.ps1 }
+              if ($project -eq 'backup-sidecar/paper-kit') {
+                cargo build --release --locked
+                if ((Get-Item target/release/uv-paper.exe).Length -eq 0) { throw 'Empty paper tool' }
+              }
+            } finally { Pop-Location }
+          }
+          git diff --exit-code
+      - name: Check PowerShell 5.1 syntax across repository scripts
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $scripts = Get-ChildItem -LiteralPath '.' -Recurse -Filter '*.ps1' -File |
+            Where-Object { $_.FullName -notmatch '\\target\\|\\\.build\\|\\recovery-c\\scripts\\test\.ps1$' } |
+            Sort-Object FullName
+          $failures = 0
+          foreach ($s in $scripts) {
+            $tokens = $null
+            $parseErrors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($s.FullName, [ref]$tokens, [ref]$parseErrors)
+            if ($parseErrors -and $parseErrors.Count -gt 0) {
+              $failures += $parseErrors.Count
+              foreach ($e in $parseErrors) {
+                Write-Error ("{0}:{1}:{2}: {3}" -f $s.FullName, $e.Extent.StartLineNumber, $e.Extent.StartColumnNumber, $e.Message) -ErrorAction Continue
+              }
+            }
+          }
+          if ($failures -gt 0) {
+            throw "PowerShell 5.1 syntax check failed with $failures error(s)."
+          }
+          Write-Host ("PowerShell 5.1 syntax check passed: {0} files, 0 errors." -f $scripts.Count)
+      - name: Check and build NightShield GUI
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
+          Push-Location gui
+          try {
+            cargo fmt --check
+            cargo clippy --locked --offline --all-targets -- -D warnings
+            cargo test --locked --offline
+          } finally { Pop-Location }
+          pwsh -NoProfile -File gui/scripts/build.ps1 -NoMirror -Offline
+          git diff --exit-code
+
+  posix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install toolchain and native libraries
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.101.0 --profile minimal --component rustfmt,clippy --no-self-update
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y musl-tools gcc libargon2-dev libsodium-dev
+            rustup target add x86_64-unknown-linux-musl
+            echo "CARGO_BUILD_TARGET=x86_64-unknown-linux-musl" >> "$GITHUB_ENV"
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc" >> "$GITHUB_ENV"
+          else
+            brew install argon2 libsodium
+            echo "CARGO_BUILD_TARGET=$(rustc -vV | awk '/^host:/ {print $2}')" >> "$GITHUB_ENV"
+          fi
+          python -I -B -m pip install --only-binary=:all: cryptography==50.0.1 pycryptodome==3.17
+      - name: Check Rust formatting, lints, tests and release image
+        run: |
+          set -euo pipefail
+          cmp Cargo.lock crates/app/Cargo.lock
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo test --locked -p usbvault-core --features interop --example usbvault-interop
+          cargo build --release --locked --bin usbvault
+          exe="target/$CARGO_BUILD_TARGET/release/usbvault"
+          test -s "$exe" && test -x "$exe"
+          "$exe" --help | grep 'usbvault'
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            file "$exe" | grep -E 'static(-pie|ally) linked|static-pie linked'
+            if readelf -d "$exe" | grep NEEDED; then exit 1; fi
+          else
+            file "$exe" | grep 'Mach-O'
+            otool -L "$exe"
+          fi
+          shasum -a 256 "$exe"
+      - name: Exercise the POSIX C99 and Python readers
+        run: |
+          set -euo pipefail
+          bash scripts/test-posix.sh
+          python -I -B -X utf8 recovery-py/tests/test_recovery.py Samples
+          python -I -B recovery-py/uv_recover.py --help
+          git diff --exit-code

@@ -1,0 +1,4 @@
+/target/
+/proxy-routes.toml
+/*.vault
+/*.keyfile

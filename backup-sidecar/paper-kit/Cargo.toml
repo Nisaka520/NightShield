@@ -1,0 +1,22 @@
+[package]
+license = "MIT OR Apache-2.0"
+name = "uv-paper"
+version = "1.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+getrandom = "0.4"
+qrcodegen-no-heap = "1.8.1"
+sha2 = { version = "0.11", features = ["zeroize"] }
+zeroize = { version = "1.9", features = ["alloc"] }
+rpassword = "7.4"
+
+[dev-dependencies]
+quircs = "0.10.3"
+
+[profile.release]
+strip = true
+lto = "thin"

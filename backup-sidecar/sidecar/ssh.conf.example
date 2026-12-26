@@ -1,0 +1,11 @@
+Host uvbox
+    HostName uvbox.invalid
+    User uvrecv
+    IdentitiesOnly yes
+    IdentityFile ./transport-identity
+    UserKnownHostsFile ./known_hosts
+    GlobalKnownHostsFile none
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    ForwardAgent no
+    RequestTTY no

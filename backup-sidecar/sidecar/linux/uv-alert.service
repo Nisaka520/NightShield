@@ -1,0 +1,9 @@
+[Unit]
+Description=Latch an offline backup alarm
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/touch /srv/uvside/ALERT
+ExecStart=/usr/bin/wall -n "UV backup alarm. Check weekly/GFS/receiver status. Do not advance or reset the ledger."
+StandardOutput=null
+StandardError=null

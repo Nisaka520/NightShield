@@ -1,0 +1,16 @@
+[Unit]
+Description=Read-only Btrfs snapshot and one-way offsite copy
+OnFailure=uv-alert.service
+RequiresMountsFor=/srv/uvside
+
+[Service]
+Type=oneshot
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+Environment=TMPDIR=/srv/uvside/gfs-tmp
+Environment=XDG_CACHE_HOME=/srv/uvside/gfs-tmp
+ExecStart=/usr/bin/python3 -I -B /opt/uvside/linux/gfs.py --prune
+TimeoutStartSec=23h
+StandardOutput=null
+StandardError=null

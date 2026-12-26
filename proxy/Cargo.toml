@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+
+[package]
+license = "MIT OR Apache-2.0"
+name = "usbvault-proxy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+publish = false
+
+[features]
+loopback-test = []
+
+[dependencies]
+usbvault-core = { path = "../crates/core" }
+zeroize = "1.8"
+getrandom = "0.4"
+subtle = "2.6"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "signal", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+httparse = "1.10"
+memchr = "2"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation"] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 1
+
+[profile.dev.package."*"]
+opt-level = 2

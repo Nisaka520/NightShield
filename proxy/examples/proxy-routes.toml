@@ -1,0 +1,21 @@
+# 示例使用保留域名。使用前核对上游、授权范围和 v1 当前条目。
+idle_seconds = 300
+lifetime_seconds = 3600
+max_streams = 4
+
+[[routes]]
+route_id = "demo"
+scheme = "https"
+host = "api.example.invalid"
+port = 443
+paths = ["/v1/models", "/v1/messages", "/v1/chat/completions"]
+header = "Authorization"
+prefix = "Bearer "
+reference = "uvref://演示/接口一"
+allow_stream = true
+pass_headers = ["Accept", "anthropic-version"]
+max_requests = 200
+rate_per_min = 60
+max_tx_bytes = 67108864
+max_rx_bytes = 67108864
+stream_idle_seconds = 180

@@ -1,0 +1,5 @@
+[resolver]
+lockfile-path = "Cargo.lock"
+
+[build]
+target-dir = "target"

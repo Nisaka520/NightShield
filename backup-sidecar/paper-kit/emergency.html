@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<title>USBVault | 离线应急操作卡</title>
+<style>
+@page { size: A4 portrait; margin: 14mm 15mm }
+* { box-sizing: border-box }
+body { margin: 0; color: #152b30; font: 10pt/1.5 "Microsoft YaHei", "Noto Sans CJK SC", sans-serif }
+main { width: 100%; max-width: 180mm; margin: auto }
+header,footer,.row { display:flex; align-items: baseline; justify-content:space-between; gap:4mm }
+header { border-top: 2mm solid; padding-top: 3mm }
+h1 { font-size: 21pt; letter-spacing: .5mm; margin: 0 }
+.mark { font: bold 9pt monospace; letter-spacing:.3mm }
+h2 { font-size: 12pt; margin: 5mm 0 2mm; border-bottom: .35mm solid; padding-bottom: 1mm }
+em { font: bold 11pt monospace; margin-right:3mm }
+p { margin: 1.8mm 0 }
+.box { border: .45mm solid; padding: 2.5mm 3mm; margin: 3mm 0 }
+.row { margin: 2.4mm 0 }
+.line { flex: 1; border-bottom: .23mm solid #52686b; min-height: 5mm }
+code { font: 9pt/1.45 Consolas, monospace; white-space: pre; color:#102127 }
+.step { padding: 1.5mm 0; border-bottom: .2mm dashed #869393 }
+.step strong { display:block; font-size: 9.5pt }
+footer { border-top: .45mm solid; margin-top: 4mm; padding-top: 2mm; font-size: 9pt }
+@media screen { body { padding: 7mm 4mm } }
+@media print { body { color:black } main { break-inside:avoid } }
+</style>
+</head>
+<body>
+<main>
+<header><h1>离线应急操作卡</h1><span class="mark">USBVAULT / V1 &nbsp; 01 / 01</span></header>
+<div class="box"><b>先断网，保留原件。</b> 在可信离线机上使用已核验的恢复器。先检出至新目录。若水位回退、哈希冲突或指纹不符，立即停写，逐份核对候选库。</div>
+
+<h2><em>01</em>仅手写线索和位置代号</h2>
+<div class="row"><span>主密码线索（严禁填写明文）</span><span class="line"></span></div>
+<div class="row"><span>独立指纹封套位置</span><span class="line"></span><span>分片门限</span><span>____ / ____</span></div>
+<div class="row"><span>分片保管点</span><span class="line"></span><span>恢复器校验值来源</span><span class="line"></span></div>
+<p>不要在此卡记录词串、QR、密钥或完整地址。分片分地密封，单独取出可信的 12 位指纹。用 <code>uv-paper restore new.key</code> 在独立介质上重组并核验，绝不并入备份盘。</p>
+
+<h2><em>02</em>3-2-1 副本索引</h2>
+<div class="row"><span>日用 A</span><span class="line"></span><span>异品牌冷备 B</span><span class="line"></span></div>
+<div class="row"><span>小主机只读快照</span><span class="line"></span><span>异地副本</span><span class="line"></span></div>
+<div class="row"><span>可信账本位置</span><span class="line"></span><span>上次确认代数</span><span class="line"></span></div>
+
+<h2><em>03</em>恢复命令 · 按需执行</h2>
+<p>示例中 <code>case</code> 在恢复器旁，<code>F:</code> 是隔离介质。按实际盘符和归档名替换。单因子文件去掉 <code>--keyfile F:\new.key</code>。主密码只在隐藏输入提示中键入。</p>
+<div class="step"><strong>1　验证候选库。失败就停，换另一份已核验的副本。</strong>
+<code>.\usbvault-recover.exe verify case\main.vault --keyfile F:\new.key</code></div>
+<div class="step"><strong>2　查看库内代数和条目。比较同一库的候选版本，按 q 退出。</strong>
+<code>.\usbvault-recover.exe view case\main.vault --keyfile F:\new.key</code></div>
+<div class="step"><strong>3　先完整验证所需归档。</strong>
+<code>.\usbvault-recover.exe verify case\archives\a.uvenc --keyfile F:\new.key</code></div>
+<div class="step"><strong>4　仅在安全卷上提取至全新目录 out\rescue01，核对后安全弹出。</strong>
+<code>.\usbvault-recover.exe extract case\archives\a.uvenc rescue01 --keyfile F:\new.key</code></div>
+
+<h2><em>04</em>现场收尾</h2>
+<p>□ 禁止云打印、共享打印、联网扫码、拍照和剪贴板。使用无留存离线设备。<br>
+□ 核对所有纸张及分片，分别封回。粉碎废页，检查打印缓存、屏幕与恢复卷。<br>
+□ 每季度为冷备通电、巡检并轮换介质。每半年实际执行一次恢复验证。</p>
+<footer><span>核验日期　____ 年 ____ 月 ____ 日</span><span>下次演练　____ 年 ____ 月</span></footer>
+</main>
+</body>
+</html>

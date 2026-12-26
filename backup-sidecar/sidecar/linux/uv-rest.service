@@ -1,0 +1,24 @@
+[Unit]
+Description=Local append-only receiver for ciphertext
+After=local-fs.target
+RequiresMountsFor=/srv/uvside/live/repo
+OnFailure=uv-alert.service
+
+[Service]
+User=uvrest
+Group=uvrest
+ExecStart=/usr/local/bin/rest-server --listen 127.0.0.1:8765 --path /srv/uvside/live/repo --htpasswd-file /etc/uvside/htpasswd --append-only --private-repos
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/uvside/live/repo
+ProtectHome=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+StandardOutput=null
+StandardError=null
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

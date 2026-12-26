@@ -1,0 +1,9 @@
+[[routes]]
+route_id = "demo"
+scheme = "http"
+host = "127.0.0.1"
+port = 1
+paths = ["/v1"]
+header = "X-Demo-Access"
+prefix = "Bearer "
+reference = "uvref://testing/first"

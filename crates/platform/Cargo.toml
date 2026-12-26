@@ -1,0 +1,24 @@
+[package]
+license.workspace = true
+name = "usbvault-platform"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+usbvault-core = { path = "../core" }
+getrandom.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", default-features = false, features = [
+ "Win32_Foundation","Win32_Storage_FileSystem","Win32_Security","Win32_Security_Authorization",
+ "Win32_System_IO","Wdk_Foundation","Wdk_Storage_FileSystem","Wdk_System_SystemServices",
+ "Win32_System_Diagnostics_Debug","Win32_System_Kernel","Win32_System_ErrorReporting","Win32_System_SystemServices","Win32_Security_Cryptography",
+ "Win32_System_Console","Win32_System_Memory","Win32_System_DataExchange","Win32_System_Threading",
+ "Win32_UI_WindowsAndMessaging","Win32_System_Power","Win32_System_SystemInformation"
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "=0.2.192", default-features = false }

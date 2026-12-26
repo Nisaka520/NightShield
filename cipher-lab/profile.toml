@@ -1,0 +1,16 @@
+# Public USBLAB02 parameters. No user data or authentication factors.
+profile = "LAB00001"
+arx_add = 0x0102_0304
+arx_rot = 7
+arx_xor = 0x1122_3344
+feistel_rot = 11
+spn_rot = [0, 1, 2, 3]
+custom_shift = 3
+
+[labels]
+inner_domain = "cipher-lab/v2/key/inner"
+outer_domain = "cipher-lab/v2/key/outer"
+nonce_domain = "cipher-lab/v2/nonce/inner"
+inner_aad = "cipher-lab/v2/inner/"
+eval_context = "cipher-lab/eval"
+bench_context = "cipher-lab/bench"

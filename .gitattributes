@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.bin -text
+**/eff_large_wordlist.txt -text
+*.sh text eol=lf

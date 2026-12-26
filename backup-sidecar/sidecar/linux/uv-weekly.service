@@ -1,0 +1,22 @@
+[Unit]
+Description=Verify every committed ciphertext set, recovery volumes and restic packs
+Requires=uv-rest.service
+After=uv-rest.service
+OnFailure=uv-alert.service
+RequiresMountsFor=/srv/uvside/store
+
+[Service]
+Type=oneshot
+User=uvrecv
+Group=uvrecv
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+Environment=TMPDIR=/srv/uvside/scratch
+ReadWritePaths=/srv/uvside/scratch
+ExecStart=/usr/bin/python3 -I -B /opt/uvside/uvside.py weekly
+TimeoutStartSec=2d
+StandardOutput=null
+StandardError=null

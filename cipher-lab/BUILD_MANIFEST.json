@@ -1,0 +1,13 @@
+{
+    "schema":  1,
+    "profile":  "LAB00001",
+    "PROFILE_FINGERPRINT":  "7389a133404c2308651f91db63cfe590dd3ce35f31edf556b557c8c9790e76ca",
+    "rustc":  "rustc 1.101.0 (4fe83d837 2026-12-22)",
+    "cargo":  "cargo 1.101.0 (6b5fa4792 2026-12-16)",
+    "sha256":  {
+                   "Cargo.lock":  "ffb365920a0f9b2a9898a8d5b983fb1b5260d4febe813805b6f5ff4b9a2f5e83",
+                   "profile.lock":  "88852ed966f327eff7fb35a36c90c2d4d203ead9cd2f5627a4e0fc6c2d5d51be",
+                   "cipher-lab.exe":  "8cd33ce9a0de66f1a160594b2c6fdf17739a79f51efcb6df55a73caa14099443",
+                   "lab-read.exe":  "162c79fc506d7c54edc837d3f4bdc969950332579452e6ff25c0f00f1be9a0e0"
+               }
+}
