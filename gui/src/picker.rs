@@ -14,8 +14,7 @@ use usbvault_core::credentials::Text;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pick {
     Key,
-    File,
-    Folder,
+    Source,
     Archive,
     Scan,
     Env,
@@ -28,8 +27,7 @@ impl Pick {
     pub fn title(self) -> &'static str {
         match self {
             Self::Key => "选择现有钥匙",
-            Self::File => "选择要加密的文件",
-            Self::Folder => "选择要加密的文件夹",
+            Self::Source => "选择要加密的文件或文件夹",
             Self::Archive => "选择密文归档",
             Self::Scan => "选择扫描目录",
             Self::Env => "选择旧环境文件",
@@ -40,11 +38,17 @@ impl Pick {
         }
     }
     pub fn directory(self) -> bool {
-        matches!(self, Self::Folder | Self::Scan | Self::Cold | Self::GitRepo)
+        matches!(self, Self::Scan | Self::Cold | Self::GitRepo)
     }
 }
 pub fn local(path: &Path) -> bool {
     use std::path::Component::*;
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    if text.split(['\\', '/']).any(|s| matches!(s, "." | "..")) {
+        return false;
+    }
     let mut parts = path.components();
     matches!(parts.next(),Some(Prefix(p)) if matches!(p.kind(),std::path::Prefix::Disk(_)))
         && matches!(parts.next(), Some(RootDir))
@@ -55,11 +59,32 @@ pub fn local(path: &Path) -> bool {
 /// Windows accepts a trailing separator for directories, while the secure
 /// file walker intentionally rejects it as an ambiguous leaf path.
 pub fn normalize_local_path(path: PathBuf) -> PathBuf {
-    let mut text = path.to_string_lossy().into_owned();
-    while text.len() > 3 && matches!(text.chars().last(), Some('\\' | '/')) {
-        text.pop();
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    let trimmed = text.trim_end_matches(['\\', '/']);
+    if trimmed.len() == text.len() || !path.is_absolute() {
+        return path;
     }
-    PathBuf::from(text)
+    if path.parent().is_none() {
+        return path.components().collect();
+    }
+    PathBuf::from(trimmed)
+}
+
+pub fn local_directory(path: &Path) -> Res<bool> {
+    if !local(path) {
+        return Err("请使用本地磁盘的完整路径，不能含有 . 或 .. 路径段。");
+    }
+    let metadata =
+        fs::symlink_metadata(path).map_err(|_| "路径不存在或无法读取，请检查位置和访问权限。")?;
+    if metadata.file_attributes() & 0x400 != 0 {
+        return Err("不能选择链接或云端占位项目，请改选本地文件或文件夹。");
+    }
+    if !metadata.is_dir() && !metadata.is_file() {
+        return Err("请选择普通文件或文件夹。");
+    }
+    Ok(metadata.is_dir())
 }
 
 fn input_path(text: &str) -> Option<PathBuf> {
@@ -107,12 +132,16 @@ fn rows(dir: &Path) -> Res<Vec<(bool, PathBuf)>> {
     });
     Ok(list)
 }
+type Entries = Vec<(bool, PathBuf)>;
+
 pub struct Picker {
     pub kind: Pick,
     here: PathBuf,
     path: Text,
-    list: Vec<(bool, PathBuf)>,
-    selected: Option<PathBuf>,
+    list: Entries,
+    loading: Option<std::sync::mpsc::Receiver<Res<Entries>>>,
+    selected: Option<(bool, PathBuf)>,
+    edited: bool,
     error: Option<&'static str>,
     drives: Vec<(char, String)>,
     shortcuts: Vec<(&'static str, PathBuf)>,
@@ -158,6 +187,8 @@ impl Picker {
             path: Text::default(),
             list: vec![],
             selected: None,
+            loading: None,
+            edited: false,
             error: None,
             drives,
             shortcuts,
@@ -171,25 +202,72 @@ impl Picker {
     fn enter(&mut self, path: PathBuf) {
         self.error = None;
         self.selected = None;
+        self.edited = false;
         let path = normalize_local_path(path);
-        self.path = field(&path.to_string_lossy());
         if !local(&path) {
             self.error = Some("请输入本地磁盘上的绝对路径。");
             return;
         }
-        if !path.is_dir() {
-            self.error = Some("此路径不是文件夹，请选择文件夹后再浏览。");
-            return;
-        }
-        match rows(&path) {
-            Ok(list) => {
-                self.here = path;
-                self.list = list;
-            }
-            Err(e) => self.error = Some(e),
-        }
+        self.path = field(&path.to_string_lossy());
+        self.here = path.clone();
+        self.list.clear();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // Switching directories drops the old receiver. A late listing
+        // cannot overwrite the user's new location or selection.
+        self.loading = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(rows(&path));
+        });
     }
+
+    fn candidate(&self) -> (&'static str, Option<PathBuf>) {
+        if self.edited {
+            return ("选择输入路径", input_path(self.path.as_str()));
+        }
+        if let Some((dir, path)) = &self.selected {
+            if *dir && self.kind != Pick::Source && !self.kind.directory() {
+                return ("请选择文件", None);
+            }
+            return (
+                if *dir {
+                    "选择此文件夹"
+                } else {
+                    "选择此文件"
+                },
+                Some(path.clone()),
+            );
+        }
+        if (self.kind.directory() || self.kind == Pick::Source)
+            && self.loading.is_none()
+            && self.error.is_none()
+            && !self.here.as_os_str().is_empty()
+            && (self.kind != Pick::Source || self.here.parent().is_some())
+        {
+            return ("选择当前文件夹", Some(self.here.clone()));
+        }
+        ("确认选择", None)
+    }
+
     pub fn show(&mut self, ctx: &Context) -> Option<PathBuf> {
+        if let Some(rx) = &self.loading {
+            use std::sync::mpsc::TryRecvError;
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.loading = None;
+                    match result {
+                        Ok(list) => self.list = list,
+                        Err(error) => self.error = Some(error),
+                    }
+                }
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50))
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.loading = None;
+                    self.error = Some("读取目录中断，请重新选择。");
+                }
+            }
+        }
         let pal = palette();
         let mut go = None;
         let mut select = None;
@@ -199,8 +277,10 @@ impl Picker {
             caption(
                 ui,
                 match self.kind {
-                    Pick::File => "这里只确认文件。目录请双击进入，或返回选择“选择文件夹”。",
-                    Pick::Folder => "这里只确认文件夹。单击目录后点击“选择此目录”即可。",
+                    Pick::Source => "单击选中要加密的文件或文件夹。双击文件夹可进入浏览。",
+                    kind if kind.directory() => {
+                        "单击选中文件夹，双击进入。也可以直接选择当前文件夹。"
+                    }
                     _ => "单击选中，双击进入目录或确认文件。",
                 },
             );
@@ -266,25 +346,23 @@ impl Picker {
                                 false,
                                 1,
                             );
+                            if r.changed() {
+                                self.selected = None;
+                                self.edited = true;
+                                self.error = None;
+                            }
                             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                                 let Some(target) = input_path(self.path.as_str()) else {
                                     self.error = Some("请输入本地磁盘上的绝对路径。");
                                     return;
                                 };
-                                if !local(&target) {
-                                    self.error = Some("仅支持本地磁盘上的绝对路径。");
-                                } else if self.kind.directory() {
-                                    if target.is_dir() {
-                                        go = Some(target);
-                                    } else {
-                                        self.error = Some("此选择器需要文件夹路径。");
+                                match local_directory(&target) {
+                                    Ok(true) => go = Some(target),
+                                    Ok(false) if !self.kind.directory() => select = Some(target),
+                                    Ok(false) => {
+                                        self.error = Some("此操作需要文件夹，请改选文件夹。")
                                     }
-                                } else if target.is_file() && native::ordinary(&target) {
-                                    select = Some(target);
-                                } else if target.is_dir() {
-                                    go = Some(target);
-                                } else {
-                                    self.error = Some("找不到可读取的普通文件，请检查路径。");
+                                    Err(e) => self.error = Some(e),
                                 }
                             }
                         });
@@ -304,12 +382,17 @@ impl Picker {
                                         Layout::top_down(Align::Center),
                                         |ui| {
                                             ui.add_space(64.);
-                                            empty_state(
-                                                ui,
-                                                "此目录为空",
-                                                "可从左侧切换常用目录或磁盘，或在上方输入路径。",
-                                                None,
-                                            );
+                                            if self.loading.is_some() {
+                                                ui.spinner();
+                                                caption(ui, "正在读取文件夹…");
+                                            } else if self.error.is_none() {
+                                                empty_state(
+                                                    ui,
+                                                    "此目录为空",
+                                                    "可切换磁盘或在上方输入路径。",
+                                                    None,
+                                                );
+                                            }
                                         },
                                     );
                                 } else {
@@ -317,7 +400,7 @@ impl Picker {
                                         .id_salt("files")
                                         .min_scrolled_height(256.)
                                         .max_height(300.)
-                                        .show_rows(ui, 31., self.list.len(), |ui, range| {
+                                        .show_rows(ui, 28., self.list.len(), |ui, range| {
                                             for i in range {
                                                 let (is_dir, item_path) = &self.list[i];
                                                 let name = item_path
@@ -325,8 +408,10 @@ impl Picker {
                                                     .unwrap_or_default()
                                                     .to_string_lossy();
                                                 let allowed = *is_dir || !self.kind.directory();
-                                                let is_selected = self.selected.as_deref()
-                                                    == Some(item_path.as_path());
+                                                let is_selected = self
+                                                    .selected
+                                                    .as_ref()
+                                                    .is_some_and(|(_, path)| path == item_path);
                                                 let (rect, raw_r) = ui.allocate_exact_size(
                                                     vec2(ui.available_width(), 28.),
                                                     if allowed {
@@ -419,7 +504,12 @@ impl Picker {
                                                             select = Some(item_path.clone());
                                                         }
                                                     } else if row_r.clicked() {
-                                                        self.selected = Some(item_path.clone());
+                                                        self.selected =
+                                                            Some((*is_dir, item_path.clone()));
+                                                        self.edited = false;
+                                                        self.error = None;
+                                                        self.path =
+                                                            field(&self.here.to_string_lossy());
                                                     }
                                                 }
                                             }
@@ -435,24 +525,7 @@ impl Picker {
                 if ui.button("取消").clicked() {
                     self.close = true;
                 }
-                let (confirm_label, confirm_target) = if self.kind.directory() {
-                    let target = self
-                        .selected
-                        .as_ref()
-                        .filter(|p| local(p) && p.is_dir())
-                        .cloned()
-                        .or_else(|| {
-                            input_path(self.path.as_str()).filter(|dir| local(dir) && dir.is_dir())
-                        });
-                    ("选择此目录", target)
-                } else {
-                    let target = self
-                        .selected
-                        .as_ref()
-                        .filter(|p| local(p) && p.is_file())
-                        .cloned();
-                    ("确认选择", target)
-                };
+                let (confirm_label, confirm_target) = self.candidate();
                 let can_confirm = confirm_target.is_some();
                 let btn =
                     Button::new(RichText::new(confirm_label).strong().color(if can_confirm {
@@ -467,45 +540,103 @@ impl Picker {
                 if ui.add_enabled(can_confirm, btn).clicked() {
                     select = confirm_target;
                 }
-                if self.kind == Pick::File && self.selected.as_ref().is_some_and(|p| p.is_dir()) {
-                    ui.colored_label(
-                        pal.gold,
-                        "当前选中的是文件夹。请双击进入目录，或改用“选择文件夹”。",
-                    );
+                if let Some((_, path)) = &self.selected {
+                    ui.add(
+                        Label::new(
+                            RichText::new(path.file_name().unwrap_or_default().to_string_lossy())
+                                .color(pal.mint),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(path.to_string_lossy());
                 } else {
-                    caption(ui, "单击选中，双击进入目录或确认文件。");
+                    caption(ui, "粘贴路径后可直接选择，按回车可进入文件夹。");
                 }
             });
             ui.label(
-                RichText::new("已跳过 OneDrive 等云端占位项目；可拖动本地文件到主窗口直接选取。")
+                RichText::new("链接和云端占位项目不会显示。可将一个本地文件或文件夹拖到主窗口。")
                     .size(12.)
                     .color(pal.dim),
             );
         });
-        if modal.should_close() {
+        if modal.should_close() || self.close {
             self.close = true;
+            return None;
         }
         if let Some(target) = go {
             self.enter(target);
+            return None;
         }
-        select
+        let target = select?;
+        match local_directory(&target) {
+            Ok(true) if self.kind == Pick::Source && target.parent().is_none() => {
+                self.error = Some("不能直接加密整个磁盘，请选择盘内的文件夹。")
+            }
+            Ok(_) if self.kind == Pick::Source => return Some(target),
+            Ok(dir) if dir == self.kind.directory() => return Some(target),
+            Ok(true) => self.error = Some("此操作需要文件，双击文件夹可进入浏览。"),
+            Ok(false) => self.error = Some("此操作需要文件夹。"),
+            Err(e) => self.error = Some(e),
+        }
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{input_path, normalize_local_path};
+    use super::{input_path, local, normalize_local_path};
     use std::path::PathBuf;
 
     #[test]
     fn trims_trailing_separators_but_keeps_drive_root() {
+        for (input, expected) in [
+            (r"C:\vault\", r"C:\vault"),
+            (r"D:\资料\\//", r"D:\资料"),
+            (r"C:\", r"C:\"),
+            (r"C:\\\", r"C:\"),
+        ] {
+            assert_eq!(
+                normalize_local_path(PathBuf::from(input)).as_os_str(),
+                expected
+            );
+        }
+        for bad in [
+            r"..\x",
+            r"C:\a\.\b",
+            r"C:\a\..\b",
+            r"\\host\share\x",
+            r"\\?\C:\x",
+        ] {
+            assert!(!local(&PathBuf::from(bad)));
+        }
+    }
+
+    #[test]
+    fn source_picker_uses_selection_or_edited_path_without_touching_disk() {
+        use super::{Pick, Picker, field};
+        let selected = PathBuf::from(r"C:\synthetic\folder");
+        let mut picker = Picker {
+            kind: Pick::Source,
+            here: PathBuf::from(r"C:\synthetic"),
+            path: field(r"C:\synthetic"),
+            selected: Some((true, selected.clone())),
+            list: vec![],
+            loading: None,
+            edited: false,
+            error: None,
+            drives: vec![],
+            shortcuts: vec![],
+            close: false,
+        };
+        assert_eq!(picker.candidate(), ("选择此文件夹", Some(selected)));
+        picker.kind = Pick::Archive;
+        assert!(picker.candidate().1.is_none());
+        picker.kind = Pick::Source;
+        picker.edited = true;
+        picker.path = field(r#""C:\synthetic\other\""#);
         assert_eq!(
-            normalize_local_path(PathBuf::from("C:\\vault\\")),
-            PathBuf::from("C:\\vault")
-        );
-        assert_eq!(
-            normalize_local_path(PathBuf::from("C:\\")),
-            PathBuf::from("C:\\")
+            picker.candidate().1.unwrap().as_os_str(),
+            r"C:\synthetic\other"
         );
     }
 

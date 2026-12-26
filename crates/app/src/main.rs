@@ -155,11 +155,6 @@ fn execute(
         None
     };
     let raw = key.as_ref().map(|k| k.read()).transpose().map_err(|_| ())?;
-    let pass_bytes = if matches!(args, ["passwd"]) {
-        Some(zeroize::Zeroizing::new(pass.as_bytes().to_vec()))
-    } else {
-        None
-    };
     let f = LockedSecret::factors(take_input(pass.release()), raw).map_err(|_| ())?;
     ui.check()?;
     let mut progress = |stage, n, total| ui.progress(stage, n, total);
@@ -188,7 +183,7 @@ fn execute(
             if matches!(args, ["passwd"]) {
                 groups::writable()?;
                 let (rev, raw_plain) = store.read_checked(&header, &f)?;
-                let _ = usbvault_core::vault::Vault::parse(&raw_plain).map_err(|_| ())?;
+                let raw_plain = LockedSecret::bytes(raw_plain);
                 let new_pass = ui.locked_input("新主密码（隐藏，Esc 取消）", true)?;
                 if new_pass.is_empty()
                     || new_pass.len() > 1024
@@ -196,21 +191,21 @@ fn execute(
                 {
                     return Err(Failure::General);
                 }
-                if pass_bytes
-                    .as_deref()
-                    .is_some_and(|old| old.as_slice() == new_pass.as_bytes())
-                {
+                if *ui.locked_input("再次输入新主密码", true)? != *new_pass {
                     return Err(Failure::General);
                 }
-                drop(pass_bytes);
-                if ui.input("再次输入新主密码", true)? != *new_pass {
-                    return Err(Failure::General);
-                }
+                ui.check()?;
                 let raw_key = key.as_ref().map(|k| k.read()).transpose().map_err(|_| ())?;
                 let new_factors = LockedSecret::factors(take_input(new_pass.release()), raw_key)
                     .map_err(|_| ())?;
+                if !new_factors.is_password_change_from(&f) {
+                    return Err(Failure::General);
+                }
                 let writer = Store::portable()?;
-                let saved = writer.rekey_checked(&rev, raw_plain, &f, &new_factors, || true)?;
+                let saved =
+                    writer.rekey_checked(&rev, raw_plain.release(), &f, &new_factors, || {
+                        ui.check().is_ok() && key.as_ref().is_none_or(|k| k.live())
+                    })?;
                 ui.written();
                 if saved.rotation_warning {
                     print!("备份轮转异常，请检查备份。\r\n");

@@ -34,6 +34,10 @@ pub struct KeySource {
     pub same_volume: bool,
 }
 impl KeySource {
+    pub fn live(&self) -> bool {
+        identity(&self.file, false).is_ok_and(|id| id == self.id)
+    }
+
     pub fn read(&self) -> Result<Keyfile> {
         use std::io::Seek;
         let mut file = &self.file;

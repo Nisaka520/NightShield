@@ -90,7 +90,12 @@ impl App {
         let step = self.view.step;
         let width = if step == Step::Media { 700. } else { 540. };
         let gap = ((ui.available_width() - width) * 0.5).max(0.);
-        ui.add_space(if step == Step::Unlock { 34. } else { 14. });
+        let top = if step == Step::Unlock {
+            ((ui.ctx().content_rect().height() - 640.) * 0.16).clamp(4., 44.)
+        } else {
+            14.
+        };
+        ui.add_space(top);
         ui.horizontal_top(|ui| {
             ui.add_space(gap);
             ui.allocate_ui_with_layout(vec2(width, 0.), Layout::top_down(Align::Min), |ui| {
@@ -254,7 +259,7 @@ impl App {
                 p.rail
             };
             let dot_color = if d.has_key {
-                p.mint
+                p.ok
             } else if !d.usb {
                 p.gold
             } else {
@@ -302,7 +307,7 @@ impl App {
                                     badge(ui, p.mint, "推荐盘");
                                 }
                                 if d.has_key {
-                                    badge(ui, p.blue, "已检测到钥匙");
+                                    badge(ui, p.ok, "已检测到钥匙");
                                 } else if !d.usb {
                                     badge(ui, p.gold, "非直连 U 盘");
                                 }
@@ -386,6 +391,7 @@ impl App {
     }
     fn password(&mut self, ui: &mut Ui, new: bool) {
         let p = palette();
+        let has_hero = !new && self.view.two && !self.test && native::has_binding();
         if new {
             title(
                 ui,
@@ -393,7 +399,7 @@ impl App {
                 "建议至少 16 个字符或多个随机词。首尾空格会保留。",
             );
         } else {
-            if self.auto_dongle && self.view.two && self.job.is_none() && native::has_binding() {
+            if self.auto_dongle && has_hero && self.job.is_none() {
                 self.auto_dongle = false;
                 self.task(Job::start(
                     "正在通过 U 盘伴侣自动解锁",
@@ -402,35 +408,33 @@ impl App {
                 ));
                 return;
             }
-            ui.vertical_centered(|ui| {
-                ui.add_space(2.);
-                shield(ui, 56.);
-                ui.add_space(8.);
-                ui.label(
-                    RichText::new("夜盾 · NightShield")
-                        .size(22.)
-                        .strong()
-                        .color(p.ink),
-                );
-                ui.add_space(2.);
-                caption(ui, "使用建库时的原始凭据解锁你的本地黑金保险箱");
-                ui.add_space(6.);
-                ui.horizontal(|ui| {
-                    let row_w = ui.available_width();
-                    let pad = ((row_w - 266.) * 0.5).max(0.);
-                    ui.add_space(pad);
-                    badge(ui, p.mint, "Argon2id + XChaCha20");
-                    badge(ui, p.ok, "纯本地离线");
+            ui.horizontal(|ui| {
+                shield(ui, 52.);
+                ui.add_space(4.);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.;
+                    ui.label(RichText::new("解锁密钥库").size(22.).strong().color(p.ink));
+                    caption(
+                        ui,
+                        if self.view.two {
+                            "请使用建库时的 U 盘钥匙和主密码"
+                        } else {
+                            "请输入建库时设置的主密码"
+                        },
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    badge(ui, p.ok, "本地离线");
                 });
             });
-            ui.add_space(10.);
-            // Hero 免密解锁入口
-            if self.view.two && native::has_binding() {
+            ui.add_space(4.);
+            ui.separator();
+            if has_hero {
                 ui.add_space(4.);
                 if ui
                     .add(
                         Button::new(
-                            RichText::new("U 盘伴侣一键免密解锁")
+                            RichText::new("使用 U 盘伴侣解锁")
                                 .size(15.5)
                                 .strong()
                                 .color(p.deep),
@@ -496,7 +500,6 @@ impl App {
             caption(ui, "极高防护会占用更多内存和等待时间，现有库按原参数打开。");
         }
         ui.add_space(6.);
-        let has_hero = !new && self.view.two && native::has_binding();
         ui.horizontal(|ui| {
             if new && ui.button("上一步").clicked() {
                 self.view.step = Step::Media;
@@ -513,15 +516,17 @@ impl App {
                         .min_size(vec2(108., 37.)),
                 )
                 .clicked()
+            } else if new {
+                primary(ui, "创建密码库")
             } else {
-                primary(
-                    ui,
-                    if new {
-                        "创建密码库"
-                    } else {
-                        "解锁密码库"
-                    },
+                ui.add(
+                    Button::new(RichText::new("解锁密钥库").size(15.).strong().color(p.deep))
+                        .fill(p.mint)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(R_SM)
+                        .min_size(vec2(ui.available_width(), 42.)),
                 )
+                .clicked()
             };
             if submit || enter {
                 if let Err(e) =

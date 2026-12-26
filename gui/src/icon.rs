@@ -134,14 +134,14 @@ fn sample_badge(u: f32, v: f32, aa: f32, small: bool) -> [f32; 4] {
         base = mix3(base, [223.0, 180.0, 104.0], glow);
 
         // 底牌暗香槟金描边
-        let rim_w = if small { 2.4 } else { 1.8 };
+        let rim_w = 1.8;
         let rim_cov = 1.0 - coverage(d_tile + rim_w, aa);
         let rim_col = mix3(
             [102.0, 80.0, 44.0],
             [184.0, 146.0, 80.0],
             (1.0 - g_t) * 0.65,
         );
-        base = mix3(base, rim_col, rim_cov * 0.92);
+        base = mix3(base, rim_col, rim_cov * if small { 0.42 } else { 0.92 });
 
         // 立体双面黑金盾
         let outer_r = 3.8;
@@ -151,9 +151,12 @@ fn sample_badge(u: f32, v: f32, aa: f32, small: bool) -> [f32; 4] {
 
         let sh_cov = coverage(d_shield, aa);
         if sh_cov > 0.0 {
-            let border_w = if small { 8.6 } else { 6.6 };
+            let border_w = if small { 9.0 } else { 6.6 };
             let inner_cov = coverage(d_shield + border_w, aa);
-            let gold = champagne_gold(u, v);
+            let mut gold = champagne_gold(u, v);
+            if small {
+                gold = mix3(gold, [240.0, 199.0, 127.0], 0.42);
+            }
 
             // 左右双斜切折面
             let facet_t = ((u + 0.8) / 1.6).clamp(0.0, 1.0);
@@ -174,16 +177,15 @@ fn sample_badge(u: f32, v: f32, aa: f32, small: bool) -> [f32; 4] {
             if !small {
                 let spine_cov = coverage(u.abs() - 0.55, aa);
                 sh_col = mix3(sh_col, [160.0, 126.0, 66.0], spine_cov * 0.24);
+                // A subpixel bevel blurs the outline at notification sizes.
+                let bevel_d = (d_shield + border_w + 1.8).abs() - 0.55;
+                let bevel_cov = coverage(bevel_d, aa) * 0.30;
+                sh_col = mix3(sh_col, [247.0, 220.0, 154.0], bevel_cov);
             }
-
-            // 内倒角高光细环
-            let bevel_d = (d_shield + border_w + 1.8).abs() - 0.55;
-            let bevel_cov = coverage(bevel_d, aa) * 0.30;
-            sh_col = mix3(sh_col, [247.0, 220.0, 154.0], bevel_cov);
 
             // 居中凹槽钥匙孔
             let key_scale = if small { 1.16 } else { 1.0 };
-            let d_key = sd_keyhole(u, v, key_scale);
+            let d_key = sd_keyhole(if small { u * 0.84 } else { u }, v, key_scale);
             let recess_cov = coverage(d_key - (if small { 1.8 } else { 1.3 }), aa);
             let key_cov = coverage(d_key, aa);
             sh_col = mix3(sh_col, [6.0, 8.0, 12.0], recess_cov * 0.88);
@@ -201,7 +203,7 @@ fn sample_badge(u: f32, v: f32, aa: f32, small: bool) -> [f32; 4] {
             base = mix3(base, sh_col, sh_cov);
         }
 
-        // 标准源オーバー合成到阴影上
+        // 将底牌叠加到阴影上。
         let out_a = tile_cov + alpha * (1.0 - tile_cov);
         if out_a > 0.0 {
             rgb = [
@@ -222,8 +224,8 @@ pub fn shield_pixels(n: u32) -> Vec<u8> {
         return Vec::new();
     }
     let scale = 128.0 / n as f32;
-    let aa = scale.max(0.75);
-    let small = n <= 24;
+    let small = n <= 32;
+    let aa = if small { scale * 0.64 } else { scale.max(0.75) };
     const SUB: [f32; 2] = [0.25, 0.75];
 
     let mut rgba = Vec::with_capacity((n * n * 4) as usize);

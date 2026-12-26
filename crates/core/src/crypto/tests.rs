@@ -222,3 +222,17 @@ fn standard_single_factor_and_identity() {
     assert_eq!(V1::before_seal(&mut buf).as_ptr(), ptr);
     assert_eq!(V1::after_open(&mut buf).as_ptr(), ptr);
 }
+
+#[test]
+fn password_change_preserves_the_original_second_factor() {
+    let keyfile = new_keyfile().unwrap();
+    let factors = |suffix: u8, key| {
+        let input = [b"synthetic-".as_slice(), &[suffix]].concat();
+        Factors::new(Secret::new(input), key).unwrap()
+    };
+    let old = factors(b'a', Some(keyfile.clone()));
+    assert!(!factors(b'a', Some(keyfile.clone())).is_password_change_from(&old));
+    assert!(!factors(b'b', None).is_password_change_from(&old));
+    assert!(!factors(b'b', Some(new_keyfile().unwrap())).is_password_change_from(&old));
+    assert!(factors(b'b', Some(keyfile)).is_password_change_from(&old));
+}

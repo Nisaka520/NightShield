@@ -1,6 +1,6 @@
 ﻿# 兼容 Windows PowerShell 5.1 与 PowerShell 7，本地构建时不写入上层工作区。
 [CmdletBinding()]
-param([switch]$Test,[switch]$Offline,[switch]$Readers,[switch]$NoMirror)
+param([switch]$Test,[switch]$Offline,[switch]$Readers,[switch]$NoMirror,[switch]$SkipGuiStart)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $repo = Split-Path -Parent $root
@@ -14,13 +14,14 @@ function Invoke-CheckedCargo([string[]] $Options) {
     if ($LASTEXITCODE -ne 0) { throw "Cargo 步骤失败 $($Options[0])" }
 }
 function Test-NightShieldStart([string]$Image) {
-    $proc = Start-Process -FilePath $Image -ArgumentList '--self-test' -WorkingDirectory $target -WindowStyle Hidden -PassThru
+    $argument = if ($SkipGuiStart) { '--help' } else { '--self-test' }
+    $proc = Start-Process -FilePath $Image -ArgumentList $argument -WorkingDirectory $target -WindowStyle Hidden -PassThru
     try {
         if (!$proc.WaitForExit(30000)) {
             $proc.Kill()
-            throw '图形自检超时'
+            throw "GUI $argument 超时"
         }
-        if ($proc.ExitCode -ne 0) { throw "图形自检失败，退出码 $($proc.ExitCode)" }
+        if ($proc.ExitCode -ne 0) { throw "GUI $argument 失败，退出码 $($proc.ExitCode)" }
     } finally { $proc.Dispose() }
 }
 Push-Location -LiteralPath $root

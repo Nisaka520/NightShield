@@ -18,6 +18,7 @@ cd "$case_dir"
 flags=(-std=c99 -O2 -Wall -Wextra -Werror)
 if [[ $(uname -s) == Darwin ]]; then
     cc=clang
+    flags+=(-Wno-sign-compare) # macOS dev_t is signed, unlike the stored uint64_t.
     for lib in argon2 libsodium; do
         prefix=$(brew --prefix "$lib")
         flags+=("-I$prefix/include" "-L$prefix/lib")

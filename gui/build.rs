@@ -48,7 +48,16 @@ fn main() {
                 dib.extend([px[2], px[1], px[0], px[3]]);
             }
         }
-        dib.resize(dib.len() + (stride * n) as usize, 0);
+        // Keep a matching one-bit AND mask for shell views that ignore alpha.
+        for row in rgba.chunks_exact(n as usize * 4).rev() {
+            let mut mask = vec![0u8; stride as usize];
+            for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
+                if px[3] < 128 {
+                    mask[x / 8] |= 0x80 >> (x % 8);
+                }
+            }
+            dib.extend(mask);
+        }
         let id = index as u16 + 1;
         resource(&mut blob, 3, id, &dib);
         let dim = if n >= 256 { 0u8 } else { n as u8 };

@@ -1,5 +1,5 @@
 use super::*;
-use crate::picker::{local, normalize_local_path};
+use crate::picker::{local, local_directory, normalize_local_path};
 use std::collections::BTreeSet;
 
 fn format_date(ts: u64) -> String {
@@ -313,7 +313,7 @@ fn location(ui: &mut Ui, path: Option<&Path>, hint: &str) {
         path.map_or_else(|| hint.to_owned(), |v| v.to_string_lossy().into_owned()),
     );
 }
-fn file_chip(ui: &mut Ui, path: &Path) -> bool {
+fn file_chip(ui: &mut Ui, path: &Path, directory: bool) -> bool {
     let p = palette();
     let full = path.to_string_lossy().into_owned();
     let name = path
@@ -330,9 +330,17 @@ fn file_chip(ui: &mut Ui, path: &Path) -> bool {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.;
                 let (dot_r, _) = ui.allocate_exact_size(vec2(7., 7.), Sense::hover());
-                ui.painter().circle_filled(dot_r.center(), 3.2, p.mint);
-                ui.add(Label::new(RichText::new(name).size(13.5).color(p.ink).strong()).truncate())
-                    .on_hover_text(full);
+                ui.painter().circle_filled(dot_r.center(), 3.2, p.ok);
+                ui.label(
+                    RichText::new(if directory { "文件夹" } else { "文件" })
+                        .size(12.)
+                        .color(p.mint),
+                );
+                ui.add_sized(
+                    vec2((ui.available_width() - 66.).clamp(60., 360.), 24.),
+                    Label::new(RichText::new(name).size(13.5).color(p.ink).strong()).truncate(),
+                )
+                .on_hover_text(full);
                 clear = ui
                     .add(
                         Button::new(RichText::new("清除").size(12.5).color(p.dim))
@@ -497,7 +505,7 @@ impl App {
                     self.key_seen = true;
                 }
             }
-            Pick::File | Pick::Folder | Pick::Archive => self.view.source = Some(p),
+            Pick::Source | Pick::Archive => self.select_source(p, false),
             Pick::Env => self.view.env = Some(p),
             Pick::Csv => self.csv_path = Some(p),
             Pick::GitRepo => match native::install_git_hook(&p) {
@@ -531,14 +539,36 @@ impl App {
             }
         }
     }
+    fn select_source(&mut self, path: PathBuf, dropped: bool) {
+        let dir = match local_directory(&path) {
+            Ok(dir) => dir,
+            Err(e) => return self.fail(e),
+        };
+        if path.parent().is_none() {
+            return self.fail("不能加密整个磁盘，请选择盘内的文件或文件夹。");
+        }
+        let archive = !dir
+            && path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("uvenc"));
+        if self.view.mode != Mode::Encrypt && !archive {
+            return self.fail("校验或解密只接受 .uvenc 文件。要加密文件夹，请先切换到“加密归档”。");
+        }
+        self.view.source = Some((path, dir));
+        self.clear_notice();
+        if dropped && archive && self.view.mode == Mode::Encrypt {
+            self.view.mode = Mode::Verify;
+            self.ok("已识别密文归档，已切换到完整性校验。");
+        }
+    }
+
     pub(super) fn dropped(&mut self, p: PathBuf) {
-        let p = normalize_local_path(p);
-        if self.view.draft.is_some() || !local(&p) {
+        if self.view.draft.is_some() {
             return;
         }
-        if !p.exists() {
-            self.fail("拖入的路径不存在或已不可访问，请重新选择。");
-            return;
+        let p = normalize_local_path(p);
+        if !local(&p) {
+            return self.fail("请拖入本地磁盘上的文件或文件夹。");
         }
         if self.view.step != Step::Home {
             if self.view.two && matches!(self.view.step, Step::Media | Step::Unlock) {
@@ -547,7 +577,11 @@ impl App {
             return;
         }
         if self.view.page == Page::Privacy {
-            if p.is_dir() {
+            let dir = match local_directory(&p) {
+                Ok(dir) => dir,
+                Err(e) => return self.fail(e),
+            };
+            if dir {
                 self.view.privacy = 0;
                 self.picked(Pick::Scan, p);
             } else if p.extension().is_some_and(|s| s.eq_ignore_ascii_case("csv")) {
@@ -562,21 +596,7 @@ impl App {
             return;
         }
         self.view.page = Page::Files;
-        let archive = p
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("uvenc"));
-        if self.view.mode != Mode::Encrypt && (!p.is_file() || !archive) {
-            self.fail("校验或解密只接受本地 .uvenc 文件，请拖入密文归档。");
-            return;
-        }
-        if archive && self.view.mode == Mode::Encrypt {
-            self.view.mode = Mode::Verify;
-        }
-        if !archive {
-            self.view.mode = Mode::Encrypt;
-        }
-        self.view.source = Some(p);
-        self.notice = None;
+        self.select_source(p, true);
     }
     pub(super) fn files(&mut self, ui: &mut Ui, s: &Session) {
         let p = palette();
@@ -651,23 +671,17 @@ impl App {
                             },
                         );
                         ui.add_space(4.);
-                        if let Some(src) = &selected_src {
-                            clear_src = file_chip(ui, src);
+                        if let Some((src, dir)) = &selected_src {
+                            clear_src = file_chip(ui, src, *dir);
                         } else {
                             caption(ui, "也可以点击下方按钮浏览本地磁盘");
                         }
                         ui.add_space(6.);
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            let approx_w = if mode == Mode::Encrypt { 200. } else { 140. };
-                            let lead = ((ui.available_width() - approx_w) * 0.5).max(0.);
-                            ui.add_space(lead);
-                            if mode == Mode::Encrypt {
-                                self.choose(ui, Pick::File, "选择文件");
-                                self.choose(ui, Pick::Folder, "选择文件夹");
-                            } else {
-                                self.choose(ui, Pick::Archive, "选择 .uvenc 归档");
-                            }
-                        });
+                        if mode == Mode::Encrypt {
+                            self.choose(ui, Pick::Source, "选择文件或文件夹");
+                        } else {
+                            self.choose(ui, Pick::Archive, "选择 .uvenc 归档");
+                        }
                         ui.add_space(4.);
                     });
                 });
@@ -716,8 +730,12 @@ impl App {
                     Mode::Extract => "确认解密",
                 },
             ) {
-                let Some(src) = self.view.source.clone() else {
-                    self.fail("请先选择一个本地文件或文件夹。");
+                let Some((src, _)) = self.view.source.clone() else {
+                    self.fail(if mode == Mode::Encrypt {
+                        "请先选择一个本地文件或文件夹。"
+                    } else {
+                        "请先选择一个 .uvenc 密文归档。"
+                    });
                     return;
                 };
                 let out = self.view.out.clone();
@@ -1936,12 +1954,10 @@ impl App {
     pub(super) fn morning_health_card(&mut self, ui: &mut Ui, show_jump: bool) {
         self.refresh_morning_probe(false);
         let p = palette();
-        let probe = self
-            .morning_probe
-            .as_ref()
-            .map(|(_, pr)| pr)
-            .cloned()
-            .unwrap_or_default();
+        let Some((_, probe)) = self.morning_probe.as_ref() else {
+            caption(ui, "正在检查伴侣、硬件和代理配置…");
+            return;
+        };
         let now = model::now();
         let (consent_tone, consent_val, consent_sub) = if probe.presence_consent {
             if self.harness_status.as_ref().is_some_and(|h| h.granted) {

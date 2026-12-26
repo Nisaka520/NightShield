@@ -66,7 +66,7 @@ fn interruptions_preserve_a_verified_generation() {
     ] {
         let store = Store::at(&fixture.base).unwrap();
         let (prev, plain) = store.read(f).unwrap();
-        let fail = store.transaction(Some(&prev), plain, f, f, Cost::Standard, |step| {
+        let fail = store.transaction(Some(&prev), plain, f, None, Cost::Standard, |step| {
             if step == phase {
                 Err(Error::Conflict)
             } else {
@@ -125,6 +125,45 @@ fn lock_conflict_and_rolling_backups() {
     assert_eq!(found, vec![2, 3, 4, 5, 6]);
 }
 #[test]
+fn rekey_rejects_an_edited_snapshot_and_cancelled_commit() {
+    use usbvault_core::vault::{Snapshot, Vault};
+    let fx = Fixture::new();
+    let store = &fx.store;
+    let old = &fx.factors;
+    let new = Factors::new(
+        Secret::new([b"test-".as_slice(), b"changed"].concat()),
+        None,
+    )
+    .unwrap();
+    assert!(new.is_password_change_from(old));
+    assert!(!old.is_password_change_from(old));
+    store.create(old, Cost::Standard).unwrap();
+    let (revision, original) = store.read(old).unwrap();
+    let mut edited = Vault::parse(&original).unwrap();
+    edited
+        .add(Snapshot {
+            title: "synthetic",
+            ..Default::default()
+        })
+        .unwrap();
+    let altered = edited.encode().unwrap();
+    assert!(matches!(
+        store.rekey_checked(&revision, altered, old, &new, || true),
+        Err(Error::Conflict)
+    ));
+    let mut first = true;
+    assert!(matches!(
+        store.rekey_checked(&revision, original.clone(), old, &new, || {
+            std::mem::take(&mut first)
+        }),
+        Err(Error::Conflict)
+    ));
+    let (current, data) = store.read(old).unwrap();
+    assert!(revision == current && data == original);
+    assert!(store.read(&new).is_err());
+}
+
+#[test]
 fn liveness_failure_stops_writes_or_defers_rotation() {
     let fx = Fixture::new();
     let s = &fx.store;
@@ -135,7 +174,7 @@ fn liveness_failure_stops_writes_or_defers_rotation() {
     let (same, p) = s.read(f).unwrap();
     assert!(rev == same);
     let saved = s
-        .transaction(Some(&rev), p, f, f, rev.cost(), |phase| {
+        .transaction(Some(&rev), p, f, None, rev.cost(), |phase| {
             if phase == Phase::Rotating {
                 return Err(Error::Conflict);
             }

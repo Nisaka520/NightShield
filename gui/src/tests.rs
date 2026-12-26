@@ -718,7 +718,7 @@ allow_stream = maybe
 #[test]
 fn light_theme_contrast_group_accent_and_kpi_scaling() {
     use eframe::egui::Color32;
-    let light = crate::style::light_palette();
+    let [dark, light] = crate::style::test_palettes();
     assert_eq!(light.mint, Color32::from_rgb(138, 95, 20)); // #8A5F14
     assert_eq!(light.ok, Color32::from_rgb(15, 118, 110)); // #0F766E
 
@@ -750,8 +750,15 @@ fn light_theme_contrast_group_accent_and_kpi_scaling() {
         crate::style::group_fourth_accent(light),
         Color32::from_rgb(109, 40, 217)
     );
-    let mut dark = light;
-    dark.light = false;
+    for p in [dark, light] {
+        for background in [p.bg, p.card, p.elevated, p.rail, p.active] {
+            for foreground in [p.ink, p.dim, p.mint] {
+                let (a, b) = (lum(background), lum(foreground));
+                let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
+                assert!(ratio >= 4.5, "text contrast {ratio:.2}");
+            }
+        }
+    }
     assert_eq!(
         crate::style::group_fourth_accent(dark),
         Color32::from_rgb(168, 148, 255)
@@ -766,9 +773,13 @@ fn light_theme_contrast_group_accent_and_kpi_scaling() {
 
 #[test]
 fn obsidian_gold_shield_icon_renders_valid_pixels() {
-    for size in [16u32, 32, 256] {
+    for size in [16u32, 24, 32, 48, 64, 128, 256] {
         let px = crate::icon::shield_pixels(size);
         assert_eq!(px.len(), (size * size * 4) as usize);
+        let at = |x: u32, y: u32| px[((y * size + x) * 4) as usize];
+        assert!(at(size / 2, size * 53 / 128) > 180);
+        assert!(at(size * 33 / 100, size * 53 / 128) < 115);
+        assert_eq!(px[3], 0);
         let mut opaque = 0usize;
         let mut gold = 0usize;
         for chunk in px.as_chunks::<4>().0 {

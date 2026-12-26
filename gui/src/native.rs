@@ -43,7 +43,7 @@ use windows_sys::Win32::{
         },
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
         Pipes::{
-            GetNamedPipeServerProcessId, PIPE_READMODE_MESSAGE, PeekNamedPipe,
+            GetNamedPipeServerProcessId, PIPE_NOWAIT, PIPE_READMODE_MESSAGE, PeekNamedPipe,
             SetNamedPipeHandleState,
         },
         Registry::{
@@ -1217,21 +1217,45 @@ struct CmdOutput {
     stderr: zeroize::Zeroizing<Vec<u8>>,
 }
 
-fn read_bounded_stream<R: Read>(mut reader: R, limit: usize) -> zeroize::Zeroizing<Vec<u8>> {
-    let mut out = zeroize::Zeroizing::new(Vec::new());
+fn pipe_available(pipe: &impl AsRawHandle) -> Result<usize, u32> {
+    let mut available = 0;
+    // SAFETY: the borrowed pipe is live and the output count is writable.
+    if unsafe {
+        PeekNamedPipe(
+            pipe.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        )
+    } == 0
+    {
+        // SAFETY: query the result of PeekNamedPipe immediately.
+        return Err(unsafe { GetLastError() });
+    }
+    Ok(available as usize)
+}
+
+// Only consume bytes already buffered in the private, single-reader pipe.
+// A descendant keeping a write handle open must never make us wait for EOF.
+fn drain_ready(reader: &mut (impl Read + AsRawHandle), out: &mut Vec<u8>, limit: usize) -> Res<()> {
     let mut buf = zeroize::Zeroizing::new([0u8; 4096]);
     loop {
-        match reader.read(&mut buf[..]) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if out.len() < limit {
-                    let take = n.min(limit - out.len());
-                    out.extend_from_slice(&buf[..take]);
-                }
-            }
+        let available = match pipe_available(reader) {
+            Ok(0) | Err(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED) => return Ok(()),
+            Err(_) => return Err("无法查询配套程序输出。"),
+            Ok(n) => n,
+        };
+        if available > limit.saturating_sub(out.len()) {
+            return Err("配套程序输出超过安全上限。");
         }
+        let n = available.min(buf.len());
+        reader
+            .read_exact(&mut buf[..n])
+            .map_err(|_| "无法读取配套程序输出。")?;
+        out.extend_from_slice(&buf[..n]);
     }
-    out
 }
 
 fn run_command_with_timeout(
@@ -1239,69 +1263,55 @@ fn run_command_with_timeout(
     timeout: Duration,
     live: impl Fn() -> bool,
 ) -> Res<CmdOutput> {
+    if !live() {
+        return Err(crate::jobs::CANCEL);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|_| "无法启动配套程序。")?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdout_handle =
-        stdout_pipe.map(|r| thread::spawn(move || read_bounded_stream(r, CMD_STDOUT_LIMIT)));
-    let stderr_handle =
-        stderr_pipe.map(|r| thread::spawn(move || read_bounded_stream(r, CMD_STDERR_LIMIT)));
+    let mut stdout = zeroize::Zeroizing::new(Vec::new());
+    let mut stderr = zeroize::Zeroizing::new(Vec::new());
     let deadline = Instant::now() + timeout;
-    let status = loop {
+    let failure = loop {
         if !live() {
-            let _ = child.kill();
-            let _ = child.wait();
-            if let Some(h) = stdout_handle {
-                let _ = h.join();
-            }
-            if let Some(h) = stderr_handle {
-                let _ = h.join();
-            }
-            return Err(crate::jobs::CANCEL);
+            break crate::jobs::CANCEL;
         }
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
-                }
-                return Err("配套程序响应超时，已终止本次调用。");
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
-                }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
-                }
-                return Err("等待配套程序结果失败。");
-            }
+        let status = match child.try_wait() {
+            Ok(status) => status,
+            Err(_) => break "等待配套程序结果失败。",
+        };
+        // Drain after observing exit as well, so the child's final write is included.
+        if let Err(e) = drain_ready(
+            child.stdout.as_mut().unwrap(),
+            &mut stdout,
+            CMD_STDOUT_LIMIT,
+        )
+        .and_then(|_| {
+            drain_ready(
+                child.stderr.as_mut().unwrap(),
+                &mut stderr,
+                CMD_STDERR_LIMIT,
+            )
+        }) {
+            break e;
         }
+        if let Some(status) = status {
+            return Ok(CmdOutput {
+                success: status.success(),
+                stdout,
+                stderr,
+            });
+        }
+        if Instant::now() >= deadline {
+            break "配套程序响应超时，已终止本次调用。";
+        }
+        thread::sleep(Duration::from_millis(20));
     };
-    let stdout = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_else(|| zeroize::Zeroizing::new(Vec::new()));
-    let stderr = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_else(|| zeroize::Zeroizing::new(Vec::new()));
-    Ok(CmdOutput {
-        success: status.success(),
-        stdout,
-        stderr,
-    })
+    if child.kill().is_ok() {
+        let _ = child.wait();
+    }
+    Err(failure)
 }
 
 pub fn status() -> Res<&'static str> {
@@ -1326,10 +1336,10 @@ pub fn status() -> Res<&'static str> {
     Ok(answer)
 }
 
-fn raw_dongle_status() -> Res<zeroize::Zeroizing<String>> {
+fn raw_dongle_status(live: &impl Fn() -> bool) -> Res<zeroize::Zeroizing<String>> {
     let mut cmd = companion(DONGLE)?;
     cmd.arg("status").creation_flags(CREATE_NO_WINDOW);
-    let mut out = run_command_with_timeout(&mut cmd, CMD_DEFAULT_TIMEOUT, || true)
+    let mut out = run_command_with_timeout(&mut cmd, CMD_DEFAULT_TIMEOUT, live)
         .map_err(|_| "无法查询伴侣。")?;
     out.stderr.zeroize();
     let ok = out.success;
@@ -1399,29 +1409,35 @@ fn parse_status_text_fallback(text: &str) -> Res<(bool, bool, u8)> {
     Err("无法确认伴侣状态。")
 }
 
-pub fn dongle_structured_status() -> Res<(bool, bool, u8)> {
+fn dongle_structured_status(live: &impl Fn() -> bool) -> Res<(bool, bool, u8)> {
     match gui_pipe_exchange_on("-guictl", b"gui-status-v1") {
         Ok(reply) => parse_dongle_status(&reply),
         Err(_) => {
-            let text = raw_dongle_status()?;
+            let text = raw_dongle_status(live)?;
             parse_status_text_fallback(&text)
         }
     }
 }
 
-pub fn ensure_dongle_ready(explicit: bool) -> Res<()> {
+pub fn ensure_dongle_ready(explicit: bool, live: impl Fn() -> bool) -> Res<()> {
     if !has_binding() || !ordinary(&home().join(DONGLE)) {
         return Err("未找到伴侣程序或尚未配对。");
     }
-    let (present, granted, reason) = match dongle_structured_status() {
+    let (present, granted, reason) = match dongle_structured_status(&live) {
         Ok(state) => state,
         Err(_) => {
+            if !live() {
+                return Err(crate::jobs::CANCEL);
+            }
             launch(DONGLE, "daemon", None)?;
             let end = Instant::now() + Duration::from_millis(2500);
             let mut latest = None;
             while Instant::now() < end {
                 thread::sleep(Duration::from_millis(100));
-                if let Ok(state) = dongle_structured_status() {
+                if !live() {
+                    return Err(crate::jobs::CANCEL);
+                }
+                if let Ok(state) = dongle_structured_status(&live) {
                     let settled =
                         state.1 || state.0 || !matches!(state.2, REASON_STARTUP | REASON_WORKING);
                     latest = Some(state);
@@ -1446,9 +1462,12 @@ pub fn ensure_dongle_ready(explicit: bool) -> Res<()> {
     if !can_unlock {
         return Err("伴侣尚未授权，请确认 U 盘已插好并解除锁定。");
     }
+    if !live() {
+        return Err(crate::jobs::CANCEL);
+    }
     let mut cmd = companion(DONGLE)?;
     cmd.arg("unlock").creation_flags(CREATE_NO_WINDOW);
-    let mut out = run_command_with_timeout(&mut cmd, Duration::from_secs(8), || true)
+    let mut out = run_command_with_timeout(&mut cmd, Duration::from_secs(8), live)
         .map_err(|_| "无法请求伴侣解锁。")?;
     out.stdout.zeroize();
     out.stderr.zeroize();
@@ -1761,7 +1780,7 @@ fn gui_pipe_exchange_on(suffix: &str, cmd: &[u8]) -> Res<zeroize::Zeroizing<Vec<
     let end = Instant::now() + Duration::from_millis(700);
     let mut pipe = loop {
         match OpenOptions::new()
-            .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE)
+            .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE)
             .security_qos_flags(SECURITY_IDENTIFICATION | SECURITY_SQOS_PRESENT)
             .open(&pipe_path)
         {
@@ -1797,58 +1816,43 @@ fn gui_pipe_exchange_on(suffix: &str, cmd: &[u8]) -> Res<zeroize::Zeroizing<Vec<
         }
         owned
     };
-    let read_mode = PIPE_READMODE_MESSAGE;
-    // Match the daemon's message-mode endpoint before doing any blocking I/O.
-    // The subsequent PeekNamedPipe/read pair then consumes one complete reply
-    // instead of waiting for an arbitrary 4 KiB buffer to fill.
-    unsafe {
-        if SetNamedPipeHandleState(pipe.as_raw_handle(), &read_mode, null_mut(), null_mut()) == 0 {
-            return Err("无法设置伴侣管道读取模式。");
-        }
+    let timeout = if suffix == "-gui" { 8000 } else { 1500 };
+    exchange_message(&mut pipe, cmd, Duration::from_millis(timeout))
+}
+
+fn exchange_message(
+    pipe: &mut File,
+    cmd: &[u8],
+    timeout: Duration,
+) -> Res<zeroize::Zeroizing<Vec<u8>>> {
+    // The daemon sends exactly one message. NOWAIT also bounds the request
+    // and acknowledgement writes if the peer stops consuming messages.
+    let mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
+    // SAFETY: the client owns a live duplex handle with FILE_WRITE_ATTRIBUTES.
+    if unsafe { SetNamedPipeHandleState(pipe.as_raw_handle(), &mode, null_mut(), null_mut()) } == 0
+    {
+        return Err("无法设置伴侣管道读取模式。");
     }
-    if pipe.write_all(cmd).is_err() {
+    if pipe.write(cmd).ok() != Some(cmd.len()) {
         return Err("向伴侣发送请求失败。");
     }
-    let timeout_ms = if suffix == "-gui" { 8000 } else { 1500 };
-    let read_deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let available = loop {
-        let mut avail = 0u32;
-        // SAFETY: pipe 句柄当前有效，只查询待读字节数，不触发阻塞读取。
-        let ok = unsafe {
-            PeekNamedPipe(
-                pipe.as_raw_handle(),
-                null_mut(),
-                0,
-                null_mut(),
-                &mut avail,
-                null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err("读取伴侣响应失败。");
+    let deadline = Instant::now() + timeout;
+    // On Windows a nonblocking File::read can yield zero while the peer
+    // is still preparing its response. Check readiness before reading.
+    let size = loop {
+        match pipe_available(pipe) {
+            Ok(0) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(0) => return Err("伴侣响应超时。"),
+            Ok(n @ 1..=4096) => break n,
+            Ok(_) => return Err("伴侣响应超过安全上限。"),
+            Err(_) => return Err("读取伴侣响应失败。"),
         }
-        if avail > 0 {
-            break avail;
-        }
-        if Instant::now() >= read_deadline {
-            return Err("伴侣响应超时。");
-        }
-        thread::sleep(Duration::from_millis(5));
     };
-    let mut buf = zeroize::Zeroizing::new(vec![0u8; 4096]);
-    if available as usize > buf.len() {
-        return Err("伴侣响应超过安全上限。");
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; size]);
+    if pipe.read(&mut buf).ok() != Some(size) {
+        return Err("伴侣响应不完整。");
     }
-    let n = available as usize;
-    if n == 0 {
-        return Err("伴侣未返回响应。");
-    }
-    let n = pipe.read(&mut buf[..n]).map_err(|_| "读取伴侣响应失败。")?;
-    let _ = pipe.write_all(&[1]);
-    if n == 0 {
-        return Err("伴侣未返回响应。");
-    }
-    buf.truncate(n);
+    let _ = pipe.write(&[1]);
     Ok(buf)
 }
 fn gui_pipe_exchange(cmd: &[u8]) -> Res<zeroize::Zeroizing<Vec<u8>>> {
@@ -2114,7 +2118,7 @@ fn json_bool(line: &str, key: &str) -> Option<bool> {
 pub fn dongle_harness_status() -> Option<HarnessStatus> {
     let mut cmd = companion(DONGLE).ok()?;
     cmd.arg("harness-status").creation_flags(CREATE_NO_WINDOW);
-    let mut out = run_command_with_timeout(&mut cmd, CMD_DEFAULT_TIMEOUT, || true).ok()?;
+    let mut out = run_command_with_timeout(&mut cmd, Duration::from_secs(22), || true).ok()?;
     out.stderr.zeroize();
     let ok = out.success;
     let text = std::str::from_utf8(&out.stdout).ok()?;
@@ -2959,5 +2963,87 @@ impl LiveProxy {
 impl Drop for LiveProxy {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod ipc_tests {
+    use super::*;
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
+    };
+
+    fn local_pair() -> (File, File) {
+        let name = format!(
+            r"\\.\pipe\nightshield-test-{:016x}",
+            getrandom::u64().unwrap()
+        );
+        // SAFETY: unique, local-only test pipe. Both ends are owned in this test.
+        let raw = unsafe {
+            CreateNamedPipeW(
+                wide_str(&name).as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                8192,
+                8192,
+                100,
+                null(),
+            )
+        };
+        assert_ne!(raw, INVALID_HANDLE_VALUE);
+        // SAFETY: take sole ownership of the newly-created server handle.
+        let server = unsafe { File::from_raw_handle(raw) };
+        let client = OpenOptions::new()
+            .access_mode(FILE_READ_DATA | FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE)
+            .open(name)
+            .unwrap();
+        (server, client)
+    }
+
+    #[test]
+    fn gui_message_accepts_one_byte_and_acknowledges() {
+        let (mut server, mut client) = local_pair();
+        let worker = thread::spawn(move || {
+            let mut data = [0u8; 16];
+            assert_eq!(server.read(&mut data).unwrap(), 4);
+            server.write_all(&[1]).unwrap();
+            assert_eq!(server.read(&mut data).unwrap(), 1);
+        });
+        let reply = exchange_message(&mut client, b"test", Duration::from_secs(2)).unwrap();
+        assert!(reply.as_slice() == [1]);
+        drop(client);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn gui_message_rejects_oversize_and_times_out_without_a_reply() {
+        let (mut server, mut client) = local_pair();
+        let start = Instant::now();
+        assert!(matches!(
+            exchange_message(&mut client, b"test", Duration::from_millis(30)),
+            Err("伴侣响应超时。")
+        ));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        server.write_all(&[0; 4097]).unwrap();
+        assert!(matches!(
+            exchange_message(&mut client, b"test", Duration::from_secs(1)),
+            Err("伴侣响应超过安全上限。")
+        ));
+    }
+
+    #[test]
+    fn helper_captures_final_output_without_waiting_for_an_open_pipe() {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.arg("--list").creation_flags(CREATE_NO_WINDOW);
+        let output = run_command_with_timeout(&mut cmd, Duration::from_secs(5), || true).unwrap();
+        assert!(output.success && !output.stdout.is_empty() && output.stderr.is_empty());
+        let (mut server, mut client) = local_pair();
+        server.write_all(b"test").unwrap();
+        let mut bytes = vec![];
+        drain_ready(&mut client, &mut bytes, 4).unwrap();
+        assert!(bytes == b"test");
+        server.write_all(b"extra").unwrap();
+        assert!(drain_ready(&mut client, &mut bytes, 4).is_err());
     }
 }

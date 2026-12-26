@@ -61,6 +61,8 @@ function Invoke-DongleUtf8 {
         $psi.WorkingDirectory = (Split-Path -Parent $ExePath)
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+        $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
         $quoted = New-Object 'System.Collections.Generic.List[string]'
         foreach ($arg in $DongleArgs) {
             $quoted.Add((ConvertTo-NativeArgument -Arg ([string]$arg)))
@@ -72,17 +74,20 @@ function Invoke-DongleUtf8 {
         }
         $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
         $stderrTask = $proc.StandardError.ReadToEndAsync()
-        if (-not $proc.WaitForExit(8000)) {
+        # The companion may spend 12 seconds waiting for a cold daemon,
+        # plus the final IPC query. Keep a separate limit on pipe drainage.
+        if (-not $proc.WaitForExit(22000)) {
             try { $proc.Kill() } catch {}
             return @{ Code = 124; Text = '' }
         }
         # A cold-started daemon must never hold the caller hostage. If an old
         # binary still inherited one of the pipes, abandon that read after a
         # bounded grace period and report a timeout to the caller.
-        if (-not $stdoutTask.Wait(1000)) {
+        if (-not [System.Threading.Tasks.Task]::WaitAll(
+            [System.Threading.Tasks.Task[]]@($stdoutTask, $stderrTask), 1000
+        )) {
             return @{ Code = 124; Text = '' }
         }
-        [void]$stderrTask.Wait(1000)
         return @{
             Code = [int]$proc.ExitCode
             Text = [string]$stdoutTask.Result
@@ -204,8 +209,10 @@ function Invoke-HarnessMain {
         switch ($mode) {
             'status' {
                 $res = Invoke-DongleUtf8 -ExePath $dongleExe -DongleArgs @('harness-status')
-                if (-not [string]::IsNullOrEmpty($res.Text)) {
-                    [Console]::Out.WriteLine($res.Text)
+                if ($res.Code -eq 124) {
+                    [Console]::Error.WriteLine('读取伴侣状态超时，请检查托盘伴侣后重试。')
+                } elseif (-not [string]::IsNullOrEmpty($res.Text)) {
+                    [Console]::Out.WriteLine($res.Text.TrimEnd())
                 }
                 $exitCode = $res.Code
             }

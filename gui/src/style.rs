@@ -37,7 +37,7 @@ const DARK: Palette = Palette {
     elevated: Color32::from_rgb(30, 36, 48), // #1E2430
     edge: Color32::from_rgb(43, 49, 64),     // #2B3140
     ink: Color32::from_rgb(242, 238, 231),   // #F2EEE7
-    dim: Color32::from_rgb(147, 153, 168),   // #9399A8
+    dim: Color32::from_rgb(159, 166, 182),   // #9FA6B6
     mint: Color32::from_rgb(223, 180, 104),  // #DFB468 香槟金
     ok: Color32::from_rgb(63, 209, 156),     // #3FD19C 翡翠绿
     blue: Color32::from_rgb(106, 168, 255),  // #6AA8FF
@@ -55,7 +55,7 @@ const LIGHT: Palette = Palette {
     elevated: Color32::from_rgb(249, 247, 243), // #F9F7F3
     edge: Color32::from_rgb(221, 214, 199),     // #DDD6C7
     ink: Color32::from_rgb(24, 26, 32),         // #181A20
-    dim: Color32::from_rgb(99, 104, 117),       // #636875
+    dim: Color32::from_rgb(86, 91, 104),        // #565B68
     mint: Color32::from_rgb(138, 95, 20),       // #8A5F14 深古铜香槟金 (contrast >= 5.5:1 on white)
     ok: Color32::from_rgb(15, 118, 110),        // #0F766E 深翡翠绿 (contrast >= 5.4:1 on white)
     blue: Color32::from_rgb(37, 99, 235),       // #2563EB
@@ -85,8 +85,8 @@ pub fn group_fourth_accent(p: Palette) -> Color32 {
 }
 
 #[cfg(test)]
-pub(crate) fn light_palette() -> Palette {
-    LIGHT
+pub(crate) fn test_palettes() -> [Palette; 2] {
+    [DARK, LIGHT]
 }
 
 pub fn apply_theme(ctx: &Context, light: bool) {
@@ -460,16 +460,19 @@ pub fn eye(ui: &mut Ui, on: bool) -> bool {
         .clicked()
 }
 
+fn icon_stroke(size: f32, color: Color32) -> Stroke {
+    Stroke::new((size * 0.1).clamp(1.35, 2.0), color)
+}
+
 /// 双色线性矢量导航图标：0=钥匙、1=体检盾、2=文件锁、3=AI 驾驶舱、4=U 盘灾备、5=深浅主题日月。
-pub fn nav_icon(ui: &mut Ui, kind: u8, size: f32, color: Color32, active: bool) {
+pub fn nav_icon(painter: &Painter, r: Rect, kind: u8, color: Color32, active: bool) {
+    let size = r.width().min(r.height());
     if !size.is_finite() || size <= 0.5 {
         return;
     }
-    let (r, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
     let at = |x: f32, y: f32| r.min + vec2(x * size, y * size);
-    let stroke = Stroke::new((size * 0.095).clamp(1.3, 2.2), color);
+    let stroke = icon_stroke(size, color);
     let tint = color.gamma_multiply(0.18);
-    let painter = ui.painter();
 
     match kind {
         // 0: 钥匙
@@ -671,7 +674,7 @@ pub enum UiIcon {
 pub fn paint_ui_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32) {
     let size = rect.width().min(rect.height());
     let at = |x: f32, y: f32| rect.min + vec2(x * rect.width(), y * rect.height());
-    let stroke = Stroke::new((size * 0.115).clamp(1.25, 2.0), color);
+    let stroke = icon_stroke(size, color);
     match icon {
         UiIcon::Search => {
             painter.circle_stroke(at(0.43, 0.43), size * 0.26, stroke);
@@ -772,19 +775,16 @@ pub fn ui_icon(ui: &mut Ui, icon: UiIcon, size: f32, color: Color32) {
 pub fn icon_button(ui: &mut Ui, icon: UiIcon, text: &str, min_size: Vec2, tip: &str) -> bool {
     let p = palette();
     let (rect, res) = ui.allocate_exact_size(min_size, Sense::click());
-    let fill = if res.hovered() { p.active } else { p.elevated };
-    let border = if res.hovered() {
-        Stroke::new(1_f32, p.mint.gamma_multiply(0.65))
-    } else {
-        Stroke::new(1_f32, p.edge)
-    };
-    let fg = if res.hovered() { p.mint } else { p.ink };
+    let engaged = res.hovered() || res.has_focus();
+    let fill = if engaged { p.active } else { p.elevated };
+    let border = Stroke::new(1_f32, if engaged { p.mint } else { p.edge });
+    let fg = if engaged { p.mint } else { p.ink };
     let paint = ui.painter();
     paint.rect_filled(rect, R_SM, fill);
     paint.rect_stroke(rect, R_SM, border, StrokeKind::Inside);
 
     let galley = paint.layout_no_wrap(text.to_owned(), FontId::proportional(12.5), fg);
-    let icon_sz = 13.0;
+    let icon_sz = 14.0;
     let gap = 5.0;
     let total_w = icon_sz + gap + galley.size().x;
     let start_x = rect.center().x - total_w * 0.5;

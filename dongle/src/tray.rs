@@ -136,7 +136,7 @@ fn mix3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 
 struct Icon(HICON);
 impl Icon {
-    fn new(accent_rgb: u32, grey_border: bool) -> Result<Self> {
+    fn pixels(accent_rgb: u32, grey_border: bool) -> ([u32; 1024], [u8; 128]) {
         // 32 x 32 BGRA with 2x2 supersampled obsidian-gold mini shield + status bead.
         let mut pixels = [0u32; 1024];
         let mut mask = [0xffu8; 128];
@@ -171,18 +171,20 @@ impl Icon {
 
                         // 迷你黑金盾牌
                         let d_sh = sd_shield_32(fx, fy);
-                        let sh_cov = cov(d_sh, 1.0);
+                        let sh_cov = cov(d_sh, 0.8);
                         if sh_cov > 0.0 {
-                            let inner_cov = cov(d_sh + 2.3, 1.0);
+                            let inner_cov = cov(d_sh + 2.65, 0.8);
                             let grad = ((fx * 0.45 + fy * 0.65) / 30.0).clamp(0.0, 1.0);
                             let border = mix3(border_hi, border_lo, grad);
                             let face =
                                 mix3(obsidian_l, obsidian_r, ((fx - 14.5) / 1.2).clamp(0.0, 1.0));
                             // 迷你钥匙孔（圆 + 竖槽）
-                            let d_kc = ((fx - 15.0).powi(2) + (fy - 12.8).powi(2)).sqrt() - 2.6;
-                            let d_ks = ((fx - 15.0).abs() - 1.35).max((fy - 17.4).abs() - 3.0);
+                            let d_kc = ((fx - 15.0).powi(2) + (fy - 12.5).powi(2)).sqrt() - 3.1;
+                            let half_width = 1.4 + (fy - 14.0).clamp(0., 6.) * 0.12;
+                            let d_ks =
+                                ((fx - 15.0).abs() - half_width).max((fy - 17.4).abs() - 3.0);
                             let k_cov = cov(d_kc.min(d_ks), 0.9);
-                            let mut col = mix3(face, border, k_cov);
+                            let mut col = mix3(face, border_hi, k_cov);
                             col = mix3(col, border, 1.0 - inner_cov);
                             rgb = col;
                             a = sh_cov;
@@ -190,7 +192,7 @@ impl Icon {
 
                         // 右下角状态光珠（带深黑曜隔离环）
                         let d_bead = ((fx - 24.5).powi(2) + (fy - 24.5).powi(2)).sqrt() - 5.1;
-                        let ring_cov = cov(d_bead - 1.5, 1.0);
+                        let ring_cov = cov(d_bead - 1.8, 0.85);
                         if ring_cov > 0.0 {
                             let bead_cov = cov(d_bead, 0.9);
                             let hl = (1.0
@@ -234,6 +236,11 @@ impl Icon {
                 }
             }
         }
+        (pixels, mask)
+    }
+
+    fn new(accent_rgb: u32, grey_border: bool) -> Result<Self> {
+        let (pixels, mask) = Self::pixels(accent_rgb, grey_border);
         // SAFETY: 32 aligned scan lines of one-bit AND and 32-bit XOR data.
         let h = unsafe {
             CreateIcon(
@@ -270,6 +277,7 @@ struct Tray {
     retry: Cell<Option<Instant>>,
     menu_open: Cell<bool>,
     notice_open: Cell<bool>,
+    refreshing: Cell<bool>,
 }
 
 pub struct Guard;
@@ -299,6 +307,7 @@ impl Guard {
             retry: Cell::new(None),
             menu_open: Cell::new(false),
             notice_open: Cell::new(false),
+            refreshing: Cell::new(false),
         });
         ICON.set(Some(tray));
         Ok(Self)
@@ -351,8 +360,13 @@ impl Tray {
         } else {
             NIM_ADD
         };
+        // Shell notifications can pump window messages before returning.
+        if self.refreshing.replace(true) {
+            return;
+        }
         // SAFETY: only a static status and countdown go to the shell. No balloons.
         let ok = unsafe { Shell_NotifyIconW(op, &data) } != 0;
+        self.refreshing.set(false);
         self.shown.set(ok.then_some(next));
         self.retry.set((!ok).then(Instant::now));
     }
@@ -524,6 +538,11 @@ pub fn dispatch(s: Option<&Session>, msg: u32, w: WPARAM, l: LPARAM) -> bool {
     let Some(t) = ICON.with_borrow(Clone::clone) else {
         return false;
     };
+    if (t.menu_open.get() || t.notice_open.get())
+        && ((msg == CALLBACK && w == 1) || (msg == WM_HOTKEY && w == KEY as usize))
+    {
+        return true;
+    }
     if msg == t.created && msg != 0 {
         t.shown.set(None);
         t.retry.set(None);
@@ -559,6 +578,21 @@ pub fn dispatch(s: Option<&Session>, msg: u32, w: WPARAM, l: LPARAM) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mini_shield_separates_keyhole_status_and_background() {
+        for (color, grey) in [(0x22d399, false), (0xf06a78, false), (0x8e98a8, true)] {
+            let (pixels, mask) = Icon::pixels(color, grey);
+            assert_eq!(pixels[0], 0);
+            let light = |x: usize, y: usize| (pixels[y * 32 + x] >> 16) & 255;
+            assert!(light(15, 12) > light(9, 12) + 120);
+            assert!(light(15, 18) > light(9, 18) + 120);
+            assert_eq!(pixels[26 * 32 + 26] & 0xffffff, color);
+            for (i, pixel) in pixels.iter().enumerate() {
+                assert_eq!(mask[i / 8] & (0x80 >> (i % 8)) != 0, pixel >> 24 < 128);
+            }
+        }
+    }
+
     #[test]
     fn chords_and_status() {
         for color in [0x12b981, 0xffb31a, 0xf54b52, 0x919ba9] {

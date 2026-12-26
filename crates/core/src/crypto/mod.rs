@@ -109,6 +109,11 @@ impl Factors {
         self.key.is_some()
     }
 
+    /// Check a password-only update without exporting either input.
+    pub fn is_password_change_from(&self, previous: &Self) -> bool {
+        self.key == previous.key && self.password != previous.password
+    }
+
     fn derive(&self, h: &Header) -> Result<XChaCha20Poly1305> {
         if self.uses_keyfile() != h.requires_keyfile() {
             return Err(Error::Authentication);

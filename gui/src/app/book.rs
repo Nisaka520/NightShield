@@ -524,7 +524,7 @@ impl App {
                     });
             });
 
-            // 中栏：轻分隔背景 + 64px 条目卡片
+            // 同一行高用于虚拟滚动和实际绘制。
             ui.allocate_ui_with_layout(vec2(list_w, h), Layout::top_down(Align::Min), |ui| {
                 Frame::new()
                     .fill(Color32::TRANSPARENT)
@@ -533,10 +533,28 @@ impl App {
                         let inner_w = (list_w - 12.).max(120.);
                         ui.set_width(inner_w);
                         ui.set_height((h - 8.).max(80.));
+                        ui.spacing_mut().item_spacing.y = 3.;
                         ui.horizontal(|ui| {
-                            caption(ui, format!("条目列表  ·  {}", items.len()));
+                            ui.label(
+                                RichText::new(if has_filter {
+                                    "筛选结果"
+                                } else {
+                                    "全部条目"
+                                })
+                                .size(13.5)
+                                .strong()
+                                .color(p.ink),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{} 条", items.len()))
+                                        .size(12.5)
+                                        .color(p.dim),
+                                );
+                            });
                         });
-                        ui.add_space(4.);
+                        ui.add_space(5.);
+                        let row_h = if h < 570. { 54. } else { 60. };
                         if items.is_empty() {
                             ui.add_space(24.);
                             if empty_state(
@@ -550,17 +568,17 @@ impl App {
                         } else {
                             ScrollArea::vertical().id_salt("entries").show_rows(
                                 ui,
-                                64.,
+                                row_h,
                                 items.len(),
                                 |ui, range| {
                                     for i in range {
                                         let m = items[i];
                                         let on = Some(m.id) == self.view.selected;
                                         let (outer, r) = ui.allocate_exact_size(
-                                            vec2(ui.available_width(), 64.),
+                                            vec2(ui.available_width(), row_h),
                                             Sense::click(),
                                         );
-                                        let rect = outer.shrink2(vec2(1., 2.));
+                                        let rect = outer.shrink2(vec2(1., 1.));
                                         let paint = ui.painter_at(outer);
                                         let fill = if on {
                                             p.active
@@ -631,7 +649,7 @@ impl App {
                                                 badge_rect.center(),
                                                 Align2::CENTER_CENTER,
                                                 "2FA",
-                                                FontId::proportional(10.5),
+                                                FontId::proportional(11.5),
                                                 p.mint,
                                             );
                                             right_reserve = 48.;
@@ -663,7 +681,7 @@ impl App {
                                         };
                                         let tgalley = paint.layout_job(tjob);
                                         paint.galley(
-                                            pos2(text_x, rect.top() + 11.),
+                                            pos2(text_x, rect.center().y - 20.),
                                             tgalley,
                                             if on { p.mint } else { p.ink },
                                         );
@@ -680,7 +698,7 @@ impl App {
                                         };
                                         let sgalley = paint.layout_job(sjob);
                                         paint.galley(
-                                            pos2(text_x, rect.top() + 33.),
+                                            pos2(text_x, rect.center().y + 2.),
                                             sgalley,
                                             p.dim,
                                         );

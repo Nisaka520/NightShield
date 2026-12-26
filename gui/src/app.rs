@@ -142,7 +142,7 @@ struct View {
     audit: Option<Vec<Finding>>,
     kind: Option<usize>,
     mode: Mode,
-    source: Option<PathBuf>,
+    source: Option<(PathBuf, bool)>,
     out: Text,
     picker: Option<Picker>,
     privacy: usize,
@@ -179,6 +179,13 @@ type DongleSnapshot = (
     Option<native::HarnessStatus>,
 );
 type UsbSnapshot = (Vec<Drive>, Option<(PathBuf, bool)>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseState {
+    Open,
+    Draining(Instant),
+    Sent,
+}
+
 pub struct App {
     hwnd: HWND,
     guarded: bool,
@@ -200,9 +207,7 @@ pub struct App {
     theme_synced: bool,
     released: bool,
     refresh: bool,
-    closing: bool,
-    close_started: Option<Instant>,
-    close_sent: bool,
+    close: CloseState,
     blocked: bool,
     auto_dongle: bool,
     meta: native::UiMeta,
@@ -217,6 +222,7 @@ pub struct App {
     presence_consent: bool,
     harness_status: Option<native::HarnessStatus>,
     morning_probe: Option<(Instant, native::MorningHealthProbe)>,
+    morning_rx: Option<std::sync::mpsc::Receiver<native::MorningHealthProbe>>,
     live_proxy: Option<native::LiveProxy>,
     proxy_ui_cache: Option<ProxyUiCache>,
     proxy_routes: Vec<ProxyRouteDraft>,
@@ -252,16 +258,13 @@ fn theme_toggle(ui: &mut Ui, p: Palette) -> bool {
     if res.hovered() {
         ui.painter().rect_filled(r, R_SM, p.elevated);
     }
-    let icon_rect = Rect::from_center_size(r.center(), Vec2::splat(16.));
-    ui.scope_builder(UiBuilder::new().max_rect(icon_rect), |ui| {
-        nav_icon(
-            ui,
-            5,
-            16.,
-            if res.hovered() { p.mint } else { p.ink },
-            false,
-        );
-    });
+    nav_icon(
+        ui.painter(),
+        Rect::from_center_size(r.center(), Vec2::splat(18.)),
+        5,
+        if res.hovered() { p.mint } else { p.ink },
+        false,
+    );
     res.on_hover_text(tip)
         .on_hover_cursor(CursorIcon::PointingHand)
         .clicked()
@@ -290,9 +293,7 @@ impl App {
             theme_synced: false,
             released: false,
             refresh: false,
-            closing: false,
-            close_started: None,
-            close_sent: false,
+            close: CloseState::Open,
             blocked: false,
             auto_dongle: !test,
             meta: if test {
@@ -317,6 +318,7 @@ impl App {
             presence_consent: false,
             harness_status: None,
             morning_probe: None,
+            morning_rx: None,
             live_proxy: None,
             proxy_ui_cache: None,
             proxy_routes: vec![],
@@ -418,8 +420,12 @@ impl App {
             .morning_probe
             .as_ref()
             .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(5));
-        if force || stale {
-            self.morning_probe = Some((Instant::now(), native::morning_health_probe()));
+        if (force || stale) && self.morning_rx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            self.morning_rx = Some(rx);
+            std::thread::spawn(move || {
+                let _ = tx.send(native::morning_health_probe());
+            });
         }
     }
     fn ok(&mut self, msg: impl Into<String>) {
@@ -492,7 +498,7 @@ impl App {
     }
     fn lock(&mut self, release: bool, reason: &str) {
         // 1. 立即取走托管零明文代理与缓存，将耗时停止动作移出 UI 阻塞主路径。
-        let pending_proxy = self.live_proxy.take();
+        self.stop_live_proxy_async();
         if let Some(mut cache) = self.proxy_ui_cache.take() {
             cache.zeroize_all();
         }
@@ -513,6 +519,7 @@ impl App {
         self.usb_rx = None;
         self.harness_status = None;
         self.morning_probe = None;
+        self.morning_rx = None;
         self.alias_edit = None;
         self.csv_path = None;
         self.proxy_cmd.zeroize();
@@ -537,17 +544,15 @@ impl App {
         self.proxy_routes.clear();
         self.scrub_stats = None;
         self.key_seen = false;
-        // 4. 在后台收尾线程完成代理停止、剪贴板清理与伴侣锁定通知，结果回传告警，绝不静默吞错。
-        let need_dongle = !self.test && native::has_binding();
-        if pending_proxy.is_some() || pending_clip.is_some() || need_dongle {
+        // 4. 伴侣联动与代理关闭互不等待，后台结果回传告警。
+        let check_dongle = !self.test;
+        if pending_clip.is_some() || check_dongle {
             let (tx, rx) = std::sync::mpsc::channel();
             self.lock_rx = Some(rx);
             std::thread::spawn(move || {
-                if let Some(mut lp) = pending_proxy {
-                    lp.stop();
-                }
                 let clip_failed = pending_clip.and_then(|mut old| old.clear().err());
-                let dongle_failed = need_dongle && native::dongle_lock(release).is_err();
+                let dongle_failed =
+                    check_dongle && native::has_binding() && native::dongle_lock(release).is_err();
                 let warn = if dongle_failed {
                     Some("已锁库，但未能通知托盘伴侣锁定，请在托盘右键手动锁定！")
                 } else {
@@ -568,25 +573,34 @@ impl App {
     const CLOSE_TIMEOUT: Duration = Duration::from_secs(4);
 
     fn begin_close(&mut self) {
-        if self.closing {
-            return;
+        if self.close == CloseState::Open {
+            self.close = CloseState::Draining(Instant::now());
+            if !self.released {
+                self.lock(true, "正在关闭");
+            }
         }
-        self.closing = true;
-        self.close_started = Some(Instant::now());
-        self.close_sent = false;
-        self.lock(true, "正在关闭");
     }
 
-    fn close_pending(&self) -> bool {
-        self.job.is_some() || self.lock_rx.is_some() || self.stop_proxy_rx.is_some()
+    // Only one command per frame. A Close echoed by eframe must pass through.
+    fn close_command(&mut self, requested: bool) -> Option<ViewportCommand> {
+        if requested && self.close == CloseState::Open {
+            if self.view.draft.is_some() {
+                self.view.confirm = Some(Confirm::DiscardClose);
+                return Some(ViewportCommand::CancelClose);
+            }
+            self.begin_close();
+        }
+        let CloseState::Draining(start) = self.close else {
+            return None;
+        };
+        let pending = self.job.is_some() || self.lock_rx.is_some() || self.stop_proxy_rx.is_some();
+        if pending && start.elapsed() < Self::CLOSE_TIMEOUT {
+            return requested.then_some(ViewportCommand::CancelClose);
+        }
+        self.close = CloseState::Sent;
+        Some(ViewportCommand::Close)
     }
 
-    fn close_ready(&self) -> bool {
-        !self.close_pending()
-            || self
-                .close_started
-                .is_some_and(|started| started.elapsed() >= Self::CLOSE_TIMEOUT)
-    }
     fn pause_idle(&self) -> bool {
         self.job.as_ref().is_some_and(|job| {
             self.job_started
@@ -612,7 +626,12 @@ impl App {
         let j = self.job.take().unwrap();
         self.job_started = None;
         if j.discard {
-            drop(j);
+            // A proxy may have finished starting just before cancellation.
+            // Never stop its process and readers on the UI thread.
+            if let Ok(Outcome::ProxyStarted(lp, _)) = j.finish() {
+                self.live_proxy = Some(*lp);
+                self.stop_live_proxy_async();
+            }
             if !self.released {
                 self.reset();
             }
@@ -673,6 +692,10 @@ impl App {
                 }
             }
             Ok(Outcome::DongleUnavailable) => (),
+            Ok(Outcome::RekeyNeedsUnlock(message)) => {
+                self.lock(false, "已锁库。");
+                self.fail(message);
+            }
             Ok(Outcome::ProxyStarted(lp, msg)) => {
                 self.stop_live_proxy_async();
                 self.live_proxy = Some(*lp);
@@ -718,6 +741,33 @@ impl App {
                     self.reset();
                 }
                 self.fail(e);
+            }
+        }
+    }
+    fn poll_cleanup(&mut self) {
+        if let Some(rx) = &self.lock_rx {
+            match rx.try_recv() {
+                Ok(warn) => {
+                    self.lock_rx = None;
+                    if let Some(msg) = warn {
+                        self.fail(msg);
+                    } else if self.released && self.close == CloseState::Open {
+                        self.ok("本次会话已释放。");
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.lock_rx = None;
+                    self.fail("锁库收尾中断，请检查剪贴板和托盘伴侣。");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.stop_proxy_rx {
+            match rx.try_recv() {
+                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.stop_proxy_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
     }
@@ -824,51 +874,22 @@ impl App {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(rx) = &self.lock_rx {
+        if let Some(rx) = &self.morning_rx {
             match rx.try_recv() {
-                Ok(warn) => {
-                    self.lock_rx = None;
-                    if let Some(msg) = warn {
-                        self.fail(msg);
-                    }
+                Ok(probe) => {
+                    self.morning_probe = Some((Instant::now(), probe));
+                    self.morning_rx = None;
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.lock_rx = None;
-                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.morning_rx = None,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        if let Some(rx) = &self.stop_proxy_rx {
-            match rx.try_recv() {
-                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.stop_proxy_rx = None;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-        }
+        self.poll_cleanup();
         self.poll();
-        if !self.test && ctx.input(|i| i.viewport().close_requested()) {
-            if self.view.draft.is_some()
-                && !matches!(self.view.confirm, Some(Confirm::DiscardClose))
-            {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                if !self.closing {
-                    self.view.confirm = Some(Confirm::DiscardClose);
-                }
-            } else if !self.closing {
-                self.begin_close();
-                if self.close_pending() {
-                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                }
-            } else if !self.close_sent {
-                // eframe may report the original request again after a cancel.
-                // Keep it cancelled while the one-and-only cleanup is in flight.
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            }
-        }
-        if self.closing && !self.close_sent && self.close_ready() {
-            self.close_sent = true;
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        let requested =
+            ctx.input(|i| i.viewport().close_requested()) || (self.test && self.frames >= 3);
+        if let Some(command) = self.close_command(requested) {
+            ctx.send_viewport_cmd(command);
         }
         if !self.test
             && !self.released
@@ -889,6 +910,9 @@ impl App {
             });
             self.refresh = false;
         }
+        if self.close != CloseState::Open || self.released {
+            return;
+        }
         if self.job.is_none() && self.view.confirm.is_none() && self.view.picker.is_none() {
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::L)) {
                 self.lock(false, "已锁库。")
@@ -899,9 +923,14 @@ impl App {
                     self.view.history = None;
                 }
             }
-            if let Some(p) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone()))
-            {
-                self.dropped(p);
+            match ctx.input(|i| match i.raw.dropped_files.as_slice() {
+                [] => Ok(None),
+                [one] => one.path.clone().map(Some).ok_or("请拖入可读取的本地路径。"),
+                _ => Err("一次只能选择一个文件或文件夹。多个文件请先放入同一文件夹。"),
+            }) {
+                Ok(Some(path)) => self.dropped(path),
+                Err(message) => self.fail(message),
+                Ok(None) => {}
             }
         }
     }
@@ -969,7 +998,7 @@ impl App {
                             .on_hover_text("锁库、联动锁定伴侣、清理剪贴板并释放钥匙，便于安全拔盘")
                             .clicked()
                         {
-                            self.lock(true, "已锁库并联动通知托盘伴侣锁定，可安全弹出 U 盘。");
+                            self.lock(true, "已锁库，正在释放设备占用。");
                         }
                         if !self.released && open {
                             let left = model::remaining(self.last_input.elapsed(), IDLE);
@@ -999,7 +1028,7 @@ impl App {
     fn rail(&mut self, ctx: &Context) {
         let p = palette();
         let vw = ctx.available_rect().width();
-        let rail_w = if vw < 1080. { 184. } else { 212. };
+        let rail_w = if vw < 1080. { 192. } else { 212. };
         let panel = SidePanel::left("rail")
             .exact_width(rail_w)
             .resizable(false)
@@ -1009,6 +1038,7 @@ impl App {
                     .inner_margin(Margin::symmetric(12, 16)),
             )
             .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 5.;
                 // 顶区：黑金盾标 + 夜盾 + 解锁状态点 + 主题切换按钮
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 9.;
@@ -1020,7 +1050,7 @@ impl App {
                             ui.spacing_mut().item_spacing.x = 5.;
                             let (dot, _) = ui.allocate_exact_size(vec2(7., 7.), Sense::hover());
                             ui.painter().circle_filled(dot.center(), 3.2, p.ok);
-                            ui.label(RichText::new("已解锁").size(11.5).color(p.ok));
+                            ui.label(RichText::new("已解锁").size(12.5).color(p.ok));
                         });
                     });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1046,7 +1076,8 @@ impl App {
                     }
                     ui.label(
                         RichText::new(format!("  {group_name}"))
-                            .size(11.5)
+                            .size(12.5)
+                            .strong()
                             .color(p.dim),
                     );
                     ui.add_space(4.);
@@ -1055,9 +1086,10 @@ impl App {
                         let (r, res) =
                             ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
                         let paint = ui.painter();
+                        let engaged = res.hovered() || res.has_focus();
                         let tone = if on {
                             p.mint
-                        } else if res.hovered() {
+                        } else if engaged {
                             p.ink
                         } else {
                             p.dim
@@ -1069,17 +1101,14 @@ impl App {
                                 1.5,
                                 p.mint,
                             );
-                        } else if res.hovered() {
+                        } else if engaged {
                             paint.rect_filled(r, R_SM, p.elevated);
                         }
                         let icon_rect =
-                            Rect::from_center_size(r.left_center() + vec2(21., 0.), Vec2::splat(16.));
-                        let _ = paint;
-                        ui.scope_builder(UiBuilder::new().max_rect(icon_rect), |ui| {
-                            nav_icon(ui, icon_kind, 16., tone, on);
-                        });
-                        ui.painter().text(
-                            r.left_center() + vec2(38., 0.),
+                            Rect::from_center_size(r.left_center() + vec2(22., 0.), Vec2::splat(18.));
+                        nav_icon(paint, icon_rect, icon_kind, tone, on);
+                        paint.text(
+                            r.left_center() + vec2(41., 0.),
                             Align2::LEFT_CENTER,
                             text,
                             FontId::proportional(14.5),
@@ -1120,7 +1149,7 @@ impl App {
                             vec2(half, 34.),
                             "一键锁库（Ctrl + L）",
                         ) {
-                            self.lock(false, "已锁库并联动通知托盘伴侣锁定，可安全弹出 U 盘。");
+                            self.lock(false, "已锁库。");
                         }
                         if icon_button(
                             ui,
@@ -1129,7 +1158,7 @@ impl App {
                             vec2(half, 34.),
                             "锁库、联动锁定伴侣、清理剪贴板并释放钥匙，便于安全拔盘",
                         ) {
-                            self.lock(true, "已锁库并联动通知托盘伴侣锁定，可安全弹出 U 盘。");
+                            self.lock(true, "已锁库，正在释放设备占用。");
                         }
                     });
                     ui.add_space(8.);
@@ -1282,7 +1311,7 @@ impl App {
             }
         }
         if let Some((ok, msg)) = self.notice.clone() {
-            let accent = if ok { p.mint } else { p.gold };
+            let accent = if ok { p.ok } else { p.gold };
             let offset_y = if has_clip { -86. } else { -18. };
             let mut close = false;
             let resp = Area::new(Id::new("toast_notice"))
@@ -1437,6 +1466,16 @@ impl App {
     }
     fn draw(&mut self, ctx: &Context) {
         let p = palette();
+        if self.close != CloseState::Open {
+            CentralPanel::default()
+                .frame(Frame::new().fill(p.bg))
+                .show(ctx, |ui| {
+                    ui.centered_and_justified(|ui| {
+                        ui.label(RichText::new("正在锁库并退出…").color(p.mint).size(17.));
+                    });
+                });
+            return;
+        }
         let home_shell = self.view.step == Step::Home
             && self.job.is_none()
             && self.view.draft.is_none()
@@ -1467,8 +1506,13 @@ impl App {
                             strong(ui, "主库无法读取");
                             caption(ui, "为保护原库，已停止新建。请检查文件与备份。");
                         } else {
-                            strong(ui, "已释放本次会话");
-                            caption(ui, "已联动通知托盘伴侣锁定，请在 Windows 中安全弹出设备。若程序也在 U 盘上，请先退出夜盾。");
+                            if self.lock_rx.is_some() || self.stop_proxy_rx.is_some() {
+                                strong(ui, "正在释放设备占用…");
+                                ui.spinner();
+                                return;
+                            }
+                            strong(ui, "已锁库");
+                            caption(ui, "请核对托盘伴侣状态，再通过 Windows 安全弹出设备。若程序也在 U 盘上，请先退出夜盾。");
                         }
                         if primary(ui, "重新检测") {
                             self.clear_notice();
@@ -1563,9 +1607,6 @@ impl eframe::App for App {
                     std::process::exit(4)
                 }
             }
-            if self.frames >= 4 {
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
             ctx.request_repaint();
         } else {
             let selected_has_totp = self
@@ -1574,7 +1615,10 @@ impl eframe::App for App {
                 .zip(self.view.selected)
                 .is_some_and(|(s, id)| s.cache.has_totp(id));
             let ok_toast = self.notice.as_ref().is_some_and(|(ok, _)| *ok);
-            let ms = if self.job.is_some()
+            let ms = if self.close != CloseState::Open {
+                40
+            } else if self.job.is_some()
+                || self.morning_rx.is_some()
                 || self.dongle_rx.is_some()
                 || self.usb_rx.is_some()
                 || self.lock_rx.is_some()
@@ -1627,23 +1671,211 @@ pub(crate) fn lock_regression(session: Box<Session>) {
 }
 
 #[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    fn app() -> App {
+        App::new(std::ptr::null_mut(), false, false, true)
+    }
+
+    #[test]
+    fn viewport_close_echo_sends_exactly_one_terminal_command() {
+        let mut app = app();
+        let ctx = Context::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.lock_rx = Some(rx);
+        let mut frame = || {
+            let mut input = RawInput::default();
+            input
+                .viewports
+                .get_mut(&ViewportId::ROOT)
+                .unwrap()
+                .events
+                .push(ViewportEvent::Close);
+            let output = ctx.run(input, |ctx| app.tick(ctx));
+            let commands = &output.viewport_output[&ViewportId::ROOT].commands;
+            let cancelled = commands
+                .iter()
+                .filter(|c| matches!(c, ViewportCommand::CancelClose))
+                .count();
+            let closed = commands
+                .iter()
+                .filter(|c| matches!(c, ViewportCommand::Close))
+                .count();
+            (cancelled, closed)
+        };
+        assert_eq!(frame(), (1, 0));
+        assert_eq!(frame(), (1, 0));
+        tx.send(None).unwrap();
+        assert_eq!(frame(), (0, 1));
+        assert_eq!(frame(), (0, 0));
+    }
+
+    #[test]
+    fn repeated_request_during_and_after_dongle_cleanup() {
+        let mut app = app();
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.lock_rx = Some(rx);
+        assert!(matches!(
+            app.close_command(true),
+            Some(ViewportCommand::CancelClose)
+        ));
+        let start = app.close;
+        assert!(matches!(start, CloseState::Draining(_)) && app.released);
+        assert!(app.close_command(false).is_none());
+        assert!(matches!(
+            app.close_command(true),
+            Some(ViewportCommand::CancelClose)
+        ));
+        assert_eq!(app.close, start);
+        tx.send(None).unwrap();
+        app.poll_cleanup();
+        assert!(matches!(
+            app.close_command(true),
+            Some(ViewportCommand::Close)
+        ));
+        assert!(app.close_command(true).is_none());
+        assert!(app.close_command(false).is_none());
+        assert_eq!(app.close, CloseState::Sent);
+    }
+
+    #[test]
+    fn repeated_request_cannot_discard_a_draft() {
+        let mut app = app();
+        app.view.draft = Some(Draft::load(None));
+        for _ in 0..3 {
+            assert!(matches!(
+                app.close_command(true),
+                Some(ViewportCommand::CancelClose)
+            ));
+            assert!(matches!(app.view.confirm, Some(Confirm::DiscardClose)));
+            assert!(app.view.draft.is_some() && !app.released);
+        }
+        app.begin_close(); // Explicit confirmation in the modal.
+        assert!(app.view.draft.is_none());
+        assert!(matches!(
+            app.close_command(false),
+            Some(ViewportCommand::Close)
+        ));
+        assert!(app.close_command(true).is_none());
+    }
+
+    #[test]
+    fn closing_does_not_join_a_stalled_worker_after_deadline() {
+        let mut app = app();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let (done, wait) = std::sync::mpsc::channel();
+        app.task(Job::start("等待合成任务", true, move |pipe| {
+            let _ = hold.recv_timeout(Duration::from_secs(3));
+            let _ = done.send(!pipe.live());
+            Err(jobs::CANCEL)
+        }));
+        app.begin_close();
+        app.close = CloseState::Draining(Instant::now() - App::CLOSE_TIMEOUT);
+        assert!(matches!(
+            app.close_command(false),
+            Some(ViewportCommand::Close)
+        ));
+        drop(app);
+        release.send(()).unwrap();
+        assert!(wait.recv_timeout(Duration::from_secs(2)).unwrap());
+    }
+
+    #[test]
+    fn cleanup_disconnect_and_deadline_both_allow_exit() {
+        for disconnect in [true, false] {
+            let mut app = app();
+            let (tx, rx) = std::sync::mpsc::channel();
+            app.stop_proxy_rx = Some(rx);
+            app.begin_close();
+            assert!(app.close_command(false).is_none());
+            if disconnect {
+                drop(tx);
+                app.poll_cleanup();
+            } else {
+                app.close = CloseState::Draining(Instant::now() - App::CLOSE_TIMEOUT);
+            }
+            assert!(matches!(
+                app.close_command(false),
+                Some(ViewportCommand::Close)
+            ));
+            assert!(app.close_command(true).is_none());
+        }
+    }
+}
+
+#[cfg(test)]
 #[test]
-fn close_state_is_idempotent_and_has_a_fallback_deadline() {
+fn dropped_directory_is_not_an_archive_even_with_an_archive_suffix() {
+    use std::fs;
     let mut app = App::new(std::ptr::null_mut(), false, false, true);
-    let (_tx, rx) = std::sync::mpsc::channel();
-    app.lock_rx = Some(rx);
+    app.view.step = Step::Home;
+    let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!("drop-{:016x}.uvenc", getrandom::u64().unwrap()));
+    fs::create_dir(&base).unwrap();
+    let file = base.join("sample.UVENC");
+    fs::write(&file, []).unwrap();
+    let mut trailing = base.clone().into_os_string();
+    trailing.push(r"\");
+    app.dropped(trailing.into());
+    assert!(app.view.page == Page::Files && app.view.mode == Mode::Encrypt);
+    assert!(
+        app.view
+            .source
+            .as_ref()
+            .is_some_and(|(path, dir)| *dir && path.as_os_str() == base.as_os_str())
+    );
+    app.dropped(file.clone());
+    assert!(app.view.mode == Mode::Verify);
+    assert!(app.notice.as_ref().is_some_and(|(ok, _)| *ok));
+    app.dropped(base.clone());
+    assert!(app.notice.as_ref().is_some_and(|(ok, _)| !ok));
+    assert!(
+        app.view
+            .source
+            .as_ref()
+            .is_some_and(|(path, dir)| !*dir && path == &file)
+    );
+    fs::remove_file(file).unwrap();
+    fs::remove_dir(base).unwrap();
+}
 
-    app.begin_close();
-    let started = app.close_started.expect("close start timestamp");
-    assert!(app.closing);
-    assert!(!app.close_sent);
-    assert!(!app.close_ready());
-
-    // A repeated close_requested event must not restart cleanup or its deadline.
-    app.begin_close();
-    assert_eq!(app.close_started, Some(started));
-    assert!(!app.close_sent);
-
-    app.close_started = Some(started - App::CLOSE_TIMEOUT - Duration::from_millis(1));
-    assert!(app.close_ready());
+#[cfg(test)]
+#[test]
+fn unlock_layout_fits_small_and_default_windows() {
+    let ctx = Context::default();
+    assert!(crate::style::install(&ctx));
+    let mut app = App::new(std::ptr::null_mut(), false, false, true);
+    app.view.step = Step::Unlock;
+    for (size, light) in [(vec2(960., 640.), false), (vec2(1190., 780.), true)] {
+        apply_theme(&ctx, light);
+        let screen = Rect::from_min_size(Pos2::ZERO, size);
+        let mut render = || {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.draw(ctx),
+            )
+        };
+        let _ = render();
+        let output = render();
+        let mut labels = 0;
+        for clipped in output.shapes {
+            if let Shape::Text(text) = clipped.shape
+                && text.galley.text() == "解锁密钥库"
+            {
+                let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                assert!(
+                    screen.contains_rect(bounds) && clipped.clip_rect.contains_rect(bounds),
+                    "clipped unlock label {bounds:?}"
+                );
+                labels += 1;
+            }
+        }
+        assert_eq!(labels, 2);
+    }
+    apply_theme(&ctx, false);
 }

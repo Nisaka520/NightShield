@@ -17,7 +17,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
     Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT,
-    System::Threading::CREATE_NO_WINDOW,
+    System::Threading::{CREATE_NO_WINDOW, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -972,21 +972,49 @@ pub fn supervisor(session: &Session, state: &HarnessState) {
     }
 }
 
+// Redirecting the three standard streams alone can still pass other
+// inheritable handles belonging to the shell that launched this CLI.
+fn spawn_detached(exe: &str, args: &'static str) -> Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::ptr::null;
+
+    let dir = Path::new(exe).parent().and_then(Path::to_str).ok_or(ERR)?;
+    let mut command = crate::wide(&format!(r#""{exe}" {args}"#));
+    let startup = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        ..Default::default()
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    // SAFETY: the executable and directory are absolute, NUL-terminated
+    // paths from the current image. No shell, user arguments or inherited
+    // handles. The writable command line stays live through CreateProcessW.
+    unsafe {
+        if CreateProcessW(
+            crate::wide(exe).as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NO_WINDOW,
+            null(),
+            crate::wide(dir).as_ptr(),
+            &startup,
+            &mut info,
+        ) == 0
+        {
+            return Err("无法启动托盘伴侣守护进程");
+        }
+        CloseHandle(info.hThread);
+        Ok(OwnedHandle::from_raw_handle(info.hProcess))
+    }
+}
+
 fn ensure_consent_daemon() -> Result<()> {
     if !binding::exists()? || !consent_marker_enabled() {
         return Err("守护进程未运行或未启用在位自动授权");
     }
     let exe = binding::image()?;
-    let mut cmd = Command::new(&exe);
-    cmd.args(["daemon", "--presence-consent"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Some(parent) = Path::new(&exe).parent() {
-        cmd.current_dir(parent);
-    }
-    cmd.spawn().map_err(|_| "无法启动托盘伴侣守护进程")?;
+    let _daemon = spawn_detached(&exe, "daemon --presence-consent")?;
     let deadline = Instant::now() + Duration::from_secs(12);
     while Instant::now() < deadline {
         if let Ok(reply) = crate::ipc::harness_exchange(b"harness-status-v1") {
@@ -1230,5 +1258,52 @@ pub fn cli_ingest(args: &[&str]) -> Result<()> {
             println!("{{\"ok\":false,\"reason\":\"守护进程未运行或不可达\"}}");
             Err("守护进程未运行或不可达")
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn detached_start_does_not_hold_caller_pipe() {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        Foundation::{ERROR_BROKEN_PIPE, GetLastError, WAIT_OBJECT_0},
+        Security::SECURITY_ATTRIBUTES,
+        System::{
+            Pipes::{CreatePipe, PeekNamedPipe},
+            Threading::WaitForSingleObject,
+        },
+    };
+    let mut reader = null_mut();
+    let mut writer = null_mut();
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: null_mut(),
+        bInheritHandle: 1,
+    };
+    // SAFETY: each local handle is transferred to one owner. Only the
+    // synthetic pipe participates, no daemon or device is started.
+    unsafe {
+        assert_ne!(CreatePipe(&mut reader, &mut writer, &attrs, 0), 0);
+        let _read = OwnedHandle::from_raw_handle(reader);
+        let write = OwnedHandle::from_raw_handle(writer);
+        let child = spawn_detached(&binding::image().unwrap(), "--list").unwrap();
+        drop(write);
+        let mut available = 0;
+        let result = PeekNamedPipe(
+            reader,
+            null_mut(),
+            0,
+            null_mut(),
+            &mut available,
+            null_mut(),
+        );
+        let error = GetLastError();
+        assert_eq!(
+            WaitForSingleObject(child.as_raw_handle(), 5000),
+            WAIT_OBJECT_0
+        );
+        assert_eq!(result, 0);
+        assert_eq!(error, ERROR_BROKEN_PIPE);
     }
 }

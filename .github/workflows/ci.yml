@@ -104,7 +104,7 @@ jobs:
             cargo clippy --locked --offline --all-targets -- -D warnings
             cargo test --locked --offline
           } finally { Pop-Location }
-          pwsh -NoProfile -File gui/scripts/build.ps1 -NoMirror -Offline
+          pwsh -NoProfile -File gui/scripts/build.ps1 -NoMirror -Offline -SkipGuiStart
           git diff --exit-code
 
   posix:

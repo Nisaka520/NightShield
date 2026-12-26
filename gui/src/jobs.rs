@@ -238,6 +238,7 @@ pub struct Report {
 pub enum Outcome {
     Opened(Box<Session>, bool, Option<Id>),
     DongleUnavailable,
+    RekeyNeedsUnlock(&'static str),
     ProxyStarted(Box<native::LiveProxy>, String),
     ProxyNeedsPassword,
     RecoveryDrill { generation: u64, entries: usize },
@@ -321,7 +322,9 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         self.cancel();
-        if let Some(h) = self.handle.take() {
+        // poll() joins completed jobs. After the shutdown deadline, dropping
+        // the handle must not reintroduce an unlimited wait on the UI thread.
+        if let Some(h) = self.handle.take().filter(JoinHandle::is_finished) {
             let _ = h.join();
         }
     }
@@ -405,7 +408,16 @@ pub fn open(master: Text, path: Option<PathBuf>, new: Option<Cost>, pipe: &Pipe)
     reopen(&store, auth, init, None, pipe)
 }
 pub fn open_via_dongle(silent: bool, pipe: &Pipe) -> Res<Outcome> {
-    let _ = native::ensure_dongle_ready(!silent);
+    pipe.check()?;
+    if let Err(e) = native::ensure_dongle_ready(!silent, || pipe.live()) {
+        pipe.check()?;
+        return if silent {
+            Ok(Outcome::DongleUnavailable)
+        } else {
+            Err(e)
+        };
+    }
+    pipe.check()?;
     let (key_path, secret) = match native::dongle_unlock() {
         Ok(pair) => pair,
         Err(_) if silent => return Ok(Outcome::DongleUnavailable),
@@ -413,6 +425,7 @@ pub fn open_via_dongle(silent: bool, pipe: &Pipe) -> Res<Outcome> {
             return Err("托盘伴侣未运行或尚未授权。请先启动伴侣并插盘授权，或输入主密码解锁。");
         }
     };
+    pipe.check()?;
     let (watch, raw) = match Watch::open(key_path) {
         Ok(pair) => pair,
         Err(_) if silent => return Ok(Outcome::DongleUnavailable),
@@ -502,6 +515,7 @@ impl Context {
         pipe: &Pipe,
     ) -> Res<Outcome> {
         use zeroize::Zeroize;
+        pipe.check()?;
         let mut old_pass = old_pass;
         let mut new_pass = new_pass;
         let mut again = again;
@@ -550,18 +564,32 @@ impl Context {
             pass_salt,
             pass_tag,
         });
-        let plain = Secret::new(raw.as_slice().to_vec());
+        if !new_auth.factors.is_password_change_from(&self.auth.factors) {
+            return Err("钥匙已变化，请插回原钥匙并重新解锁。");
+        }
+        pipe.check()?;
         let store = writable()?;
-        let saved = store
-            .rekey_checked(
-                &self.rev,
-                plain,
-                &self.auth.factors,
-                &new_auth.factors,
-                || pipe.live_with(&new_auth),
-            )
-            .map_err(error)?;
-        reopen(&store, new_auth, Some(saved), None, pipe)
+        let saved = match store.rekey_checked(
+            &self.rev,
+            raw.release(),
+            &self.auth.factors,
+            &new_auth.factors,
+            || pipe.live_with(&new_auth) && self.auth.live(),
+        ) {
+            Ok(saved) => saved,
+            Err(storage::Error::Unconfirmed) => {
+                return Ok(Outcome::RekeyNeedsUnlock(
+                    "改密提交状态未确认，已锁库。请先用新主密码重新打开并核对版本。",
+                ));
+            }
+            Err(e) => return Err(error(e)),
+        };
+        // Publication succeeded. Never return to the old writable session.
+        Ok(
+            reopen(&store, new_auth, Some(saved), None, pipe).unwrap_or(Outcome::RekeyNeedsUnlock(
+                "新主密码已保存，但未能重新打开。请用新主密码解锁并核对版本。",
+            )),
+        )
     }
     pub fn import(self, path: PathBuf, group: Text, pipe: &Pipe) -> Res<Outcome> {
         let store = writable()?;
@@ -838,6 +866,7 @@ pub fn start_proxy_via_dongle(routes: PathBuf, pipe: &Pipe) -> Res<Outcome> {
     }
     let res = native::LiveProxy::start(&routes, Some(&key_path), secret.as_slice());
     secret.zeroize();
+    pipe.check()?;
     res.map(|lp| {
         Outcome::ProxyStarted(
             Box::new(lp),
@@ -856,6 +885,7 @@ pub fn start_proxy_with_password(
     pipe.check()?;
     let res = native::LiveProxy::start(&routes, key.as_deref(), master.as_bytes());
     master.zeroize();
+    pipe.check()?;
     res.map(|lp| {
         Outcome::ProxyStarted(
             Box::new(lp),

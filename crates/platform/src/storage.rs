@@ -355,7 +355,7 @@ impl Store {
         p[..4].copy_from_slice(b"VDB1");
         getrandom::fill(&mut p[4..20]).map_err(|_| crypto::Error::Random)?;
         p[20] = 1;
-        self.transaction(None, p, f, f, cost, |_| Ok(()))
+        self.transaction(None, p, f, None, cost, |_| Ok(()))
     }
     /// Supply a serialized VDB1 snapshot with its current id and generation.
     /// The store advances the generation only for a new commit.
@@ -369,7 +369,7 @@ impl Store {
         f: &Factors,
         mut live: impl FnMut() -> bool,
     ) -> Result<Saved> {
-        self.transaction(Some(prev), plain, f, f, prev.cost(), |_| {
+        self.transaction(Some(prev), plain, f, None, prev.cost(), |_| {
             if live() { Ok(()) } else { Err(Error::Conflict) }
         })
     }
@@ -383,7 +383,10 @@ impl Store {
         new_f: &Factors,
         mut live: impl FnMut() -> bool,
     ) -> Result<Saved> {
-        self.transaction(Some(prev), plain, old_f, new_f, prev.cost(), |_| {
+        if !live() {
+            return Err(Error::Conflict);
+        }
+        self.transaction(Some(prev), plain, old_f, Some(new_f), prev.cost(), |_| {
             if live() { Ok(()) } else { Err(Error::Conflict) }
         })
     }
@@ -392,21 +395,25 @@ impl Store {
         expected: Option<&Revision>,
         mut plain: Secret,
         verify_old: &Factors,
-        seal_new: &Factors,
+        rekey: Option<&Factors>,
         cost: Cost,
         mut checkpoint: impl FnMut(Phase) -> Result<()>,
     ) -> Result<Saved> {
+        let seal_new = rekey.unwrap_or(verify_old);
         let _lock = self.lock()?;
         let dir = ensure(&self.data, "backups")?;
         let (id, generation) = identity(&plain)?;
         let current = if let Some(rev) = expected {
             let previous = load(&self.data, "main.vault")?;
-            if id != rev.id
-                || generation != rev.generation
-                || decode(&previous, verify_old)?.0 != *rev
-            {
+            if id != rev.id || generation != rev.generation {
                 return Err(Error::Conflict);
             }
+            let (on_disk, snapshot) = decode(&previous, verify_old)?;
+            // A rekey may advance the generation, but cannot also edit records.
+            if on_disk != *rev || (rekey.is_some() && snapshot != plain) {
+                return Err(Error::Conflict);
+            }
+            drop(snapshot);
             plain[20..28].copy_from_slice(
                 &generation
                     .checked_add(1)
